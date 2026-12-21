@@ -300,50 +300,65 @@ impl Inner {
         let block = self.opts.block_size;
         let mut cur = offset;
         let mut missed = false;
-        let mut cache = self.lock();
+        let mut cache: Option<MutexGuard<'_, Cache>> = None;
         while cur < end {
-            match cache.find(cur) {
+            let mut guard = cache.take().unwrap_or_else(|| self.lock());
+            match guard.find(cur) {
                 Some((start, ext)) => match &ext.state {
                     State::Ready(data) => {
                         let stop = ext.end.min(end);
-                        let src = &data[(cur - start) as usize..(stop - start) as usize];
-                        buf[(cur - offset) as usize..(stop - offset) as usize].copy_from_slice(src);
+                        let slice = data.slice((cur - start) as usize..(stop - start) as usize);
                         let ext_end = ext.end;
-                        if cache.touch(start) {
-                            self.readahead(&mut cache, ext_end);
+                        let mut evicted = Vec::new();
+                        let ra_spans = if guard.touch(start) {
+                            self.readahead_spans(&mut guard, ext_end, &mut evicted)
+                        } else {
+                            Vec::new()
+                        };
+                        drop(guard);
+                        drop(evicted);
+                        if !ra_spans.is_empty() {
+                            self.spawn_fetches(ra_spans);
                         }
+                        buf[(cur - offset) as usize..(stop - offset) as usize]
+                            .copy_from_slice(&slice);
                         cur = stop;
                     }
                     State::Pending => {
-                        cache = self.ready.wait(cache).unwrap_or_else(|e| e.into_inner());
+                        cache = Some(self.ready.wait(guard).unwrap_or_else(|e| e.into_inner()));
                     }
                 },
                 None => {
                     missed = true;
-                    let gap_end = cache.next_start(cur).unwrap_or(u64::MAX).min(end);
+                    let gap_end = guard.next_start(cur).unwrap_or(u64::MAX).min(end);
                     if gap_end - cur >= block {
                         // Long read: fetch straight into the caller, bypassing the cache.
-                        drop(cache);
+                        drop(guard);
                         let dst = &mut buf[(cur - offset) as usize..(gap_end - offset) as usize];
                         self.fetch_into(cur, dst)?;
                         cur = gap_end;
-                        cache = self.lock();
                         continue;
                     }
                     let a = cur / block * block;
                     let b = a.saturating_add(block).min(self.len);
-                    let sequential = a > 0 && cache.find(a - 1).is_some();
-                    let mine = cache.reserve(a..b, block, false);
-                    cache.evict_to(self.cap);
-                    if sequential {
-                        self.readahead(&mut cache, b);
+                    let sequential = a > 0 && guard.find(a - 1).is_some();
+                    let mine = guard.reserve(a..b, block, false);
+                    let mut evicted = Vec::new();
+                    guard.evict_to(self.cap, &mut evicted);
+                    let ra_spans = if sequential {
+                        self.readahead_spans(&mut guard, b, &mut evicted)
+                    } else {
+                        Vec::new()
+                    };
+                    drop(guard);
+                    drop(evicted);
+                    if !ra_spans.is_empty() {
+                        self.spawn_fetches(ra_spans);
                     }
-                    drop(cache);
-                    let got = self.fetch_reserved(&mine);
-                    cache = self.lock();
+                    let got = self.fetch_reserved(&mine)?;
                     // Copy from what this thread fetched. A small cache may have
                     // evicted it already, and refetching would loop.
-                    for (r, data) in got? {
+                    for (r, data) in got {
                         if r.start <= cur && cur < r.end {
                             let stop = r.end.min(end);
                             buf[(cur - offset) as usize..(stop - offset) as usize].copy_from_slice(
@@ -361,36 +376,46 @@ impl Inner {
         Ok(())
     }
 
-    /// Keep `readahead` blocks in flight after `from`, within half the budget.
-    fn readahead(self: &Arc<Self>, cache: &mut Cache, from: u64) {
+    /// Reserve up to `readahead` blocks after `from`, within half the budget.
+    /// Caller drops the cache lock and `evicted` before spawning the returned fetches.
+    fn readahead_spans(
+        &self,
+        cache: &mut Cache,
+        from: u64,
+        evicted: &mut Vec<Bytes>,
+    ) -> Vec<Range<u64>> {
         let n = self.opts.readahead as u64;
         if n == 0 || from >= self.len {
-            return;
+            return Vec::new();
         }
         let block = self.opts.block_size;
         let to = from.saturating_add(n.saturating_mul(block)).min(self.len);
         let room = (self.cap / 2).saturating_sub(cache.pending_bytes);
         let to = to.min(from.saturating_add(room));
         if to <= from {
-            return;
+            return Vec::new();
         }
         let spans = cache.reserve(from..to, block, true);
-        cache.evict_to(self.cap);
-        self.spawn_fetches(spans);
+        cache.evict_to(self.cap, evicted);
+        spans
     }
 
     fn prefetch(self: &Arc<Self>, ranges: &[Range<u64>]) {
         let block = self.opts.block_size;
-        let mut sorted: Vec<Range<u64>> = ranges
-            .iter()
-            .map(|r| r.start.min(self.len)..r.end.min(self.len))
-            .filter(|r| r.start < r.end)
-            .collect();
-        sorted.sort_by_key(|r| r.start);
+        let mut sorted = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let start = r.start.min(self.len);
+            let end = r.end.min(self.len);
+            if start < end {
+                sorted.push(start..end);
+            }
+        }
+        sorted.sort_unstable_by_key(|r| r.start);
         let merged = coalesce(&sorted, self.opts.coalesce_gap);
         let mut cache = self.lock();
         let mut budget = (self.cap / 2).saturating_sub(cache.pending_bytes);
-        let mut spans = Vec::new();
+        let mut spans = Vec::with_capacity(merged.len());
+        let mut evicted = Vec::new();
         for span in merged {
             if budget == 0 {
                 break;
@@ -400,8 +425,9 @@ impl Inner {
             budget = budget.saturating_sub(got.iter().map(|r| r.end - r.start).sum());
             spans.extend(got);
         }
-        cache.evict_to(self.cap);
+        cache.evict_to(self.cap, &mut evicted);
         drop(cache);
+        drop(evicted);
         self.spawn_fetches(spans);
     }
 
@@ -472,7 +498,7 @@ impl Inner {
     fn fetch_into(self: &Arc<Self>, start: u64, dst: &mut [u8]) -> Result<()> {
         let block = self.opts.block_size;
         let end = start.saturating_add(dst.len() as u64);
-        let mut parts = Vec::new();
+        let mut parts = Vec::with_capacity((end - start).div_ceil(block) as usize);
         let mut a = start;
         while a < end {
             let b = a.saturating_add(block).min(end);
@@ -579,7 +605,7 @@ impl Drop for PendingGuard {
 
 /// Merge sorted ranges whose gap is at most `gap` bytes.
 pub fn coalesce(sorted: &[Range<u64>], gap: u64) -> Vec<Range<u64>> {
-    let mut out: Vec<Range<u64>> = Vec::new();
+    let mut out: Vec<Range<u64>> = Vec::with_capacity(sorted.len().min(256));
     for r in sorted {
         match out.last_mut() {
             Some(last) if r.start <= last.end.saturating_add(gap) => {
@@ -696,26 +722,33 @@ impl Cache {
     }
 
     fn touch(&mut self, start: u64) -> bool {
-        self.tick += 1;
-        let tick = self.tick;
         let Some(ext) = self.map.get_mut(&start) else {
             return false;
         };
+        if ext.tick == self.tick {
+            return std::mem::take(&mut ext.ahead);
+        }
+        self.tick += 1;
+        let tick = self.tick;
         self.lru.remove(&ext.tick);
         ext.tick = tick;
         self.lru.insert(tick, start);
         std::mem::take(&mut ext.ahead)
     }
 
-    /// Drop least recently used ready extents until `bytes <= cap`. Pending
-    /// extents stay: someone is waiting for them.
-    fn evict_to(&mut self, cap: u64) {
+    /// Collect least recently used ready extents until `bytes <= cap` into
+    /// `evicted` so the caller drops their `Bytes` buffers after releasing the
+    /// cache mutex. Pending extents stay: someone is waiting for them.
+    fn evict_to(&mut self, cap: u64, evicted: &mut Vec<Bytes>) {
         while self.bytes > cap {
             let Some((_, start)) = self.lru.pop_first() else {
                 break;
             };
             if let Some(ext) = self.map.remove(&start) {
                 self.bytes -= ext.end - start;
+                if let State::Ready(data) = ext.state {
+                    evicted.push(data);
+                }
             }
         }
     }
@@ -740,12 +773,18 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// Run `fut` on the shared runtime and wait for it from a plain thread. Works
-/// from inside another tokio runtime too, because the caller never enters ours.
+/// from inside another tokio runtime too, because the caller never enters ours
+/// when already on a tokio thread.
 pub(crate) fn block_on<F>(fut: F) -> Result<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    if tokio::runtime::Handle::try_current().is_err() {
+        let run = std::panic::AssertUnwindSafe(|| runtime().block_on(fut));
+        return std::panic::catch_unwind(run)
+            .map_err(|_| other("I/O task stopped before it finished"));
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     runtime().spawn(async move {
         let _ = tx.send(fut.await);
