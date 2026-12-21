@@ -154,7 +154,45 @@ impl IndexCache {
     }
 }
 
-fn read_le_vec<T, const N: usize>(
+/// Marker for plain integer column types with no padding bytes and all bit
+/// patterns valid, allowing bulk little-endian copies on little-endian hosts.
+///
+/// # Safety
+/// Implementors must have no uninitialized padding bytes and every bit pattern
+/// must be a valid value of the type.
+unsafe trait LePod: Copy {}
+
+// SAFETY: `i16`, `i32`, and `u32` are primitive integers with no padding and
+// every bit pattern valid.
+unsafe impl LePod for i16 {}
+unsafe impl LePod for i32 {}
+unsafe impl LePod for u32 {}
+
+#[cfg(target_endian = "little")]
+fn read_le_vec<T: LePod, const N: usize>(
+    bytes: &[u8],
+    at: &mut usize,
+    n: usize,
+    _from_le: fn([u8; N]) -> T,
+) -> Vec<T> {
+    assert_eq!(std::mem::size_of::<T>(), N);
+    let byte_len = N * n;
+    let part = &bytes[*at..*at + byte_len];
+    *at += byte_len;
+    let mut out = Vec::<T>::with_capacity(n);
+    // SAFETY: `T: LePod` has size `N`, no padding, and all bit patterns valid.
+    // On little-endian hosts `part` holds `n * N` initialized little-endian
+    // bytes and `out` has capacity `n`, so copying `byte_len` bytes initializes
+    // `n` elements of `T` without overlapping `part`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(part.as_ptr(), out.as_mut_ptr().cast::<u8>(), byte_len);
+        out.set_len(n);
+    }
+    out
+}
+
+#[cfg(not(target_endian = "little"))]
+fn read_le_vec<T: LePod, const N: usize>(
     bytes: &[u8],
     at: &mut usize,
     n: usize,
@@ -167,7 +205,22 @@ fn read_le_vec<T, const N: usize>(
         .collect()
 }
 
-fn write_le_slice<T: Copy, const N: usize>(out: &mut Vec<u8>, col: &[T], to_le: fn(T) -> [u8; N]) {
+#[cfg(target_endian = "little")]
+fn write_le_slice<T: LePod, const N: usize>(
+    out: &mut Vec<u8>,
+    col: &[T],
+    _to_le: fn(T) -> [u8; N],
+) {
+    assert_eq!(std::mem::size_of::<T>(), N);
+    let byte_len = std::mem::size_of_val(col);
+    // SAFETY: `T: LePod` has no padding bytes, so viewing `col` as `byte_len`
+    // initialized bytes is sound and already in little-endian wire order.
+    let raw = unsafe { std::slice::from_raw_parts(col.as_ptr().cast::<u8>(), byte_len) };
+    out.extend_from_slice(raw);
+}
+
+#[cfg(not(target_endian = "little"))]
+fn write_le_slice<T: LePod, const N: usize>(out: &mut Vec<u8>, col: &[T], to_le: fn(T) -> [u8; N]) {
     for &v in col {
         out.extend_from_slice(&to_le(v));
     }

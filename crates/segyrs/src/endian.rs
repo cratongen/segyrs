@@ -38,9 +38,64 @@ impl std::fmt::Display for Endian {
 
 /// Swap consecutive pairs of bytes in place. A trailing odd byte stays.
 pub fn pair_swap(buf: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if buf.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` was just verified.
+            unsafe {
+                pair_swap_avx2(buf);
+            }
+            return;
+        }
+    }
+    pair_swap_scalar(buf);
+}
+
+#[inline]
+fn pair_swap_scalar(buf: &mut [u8]) {
     for pair in buf.chunks_exact_mut(2) {
         pair.swap(0, 1);
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pair_swap_avx2(buf: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+
+    let mask = _mm256_setr_epi8(
+        1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10,
+        13, 12, 15, 14,
+    );
+    let len = buf.len();
+    let ptr = buf.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 128 <= len {
+        // SAFETY: `i + 128 <= len`, so all four 32-byte unaligned loads/stores are in bounds.
+        let p0 = ptr.add(i).cast::<__m256i>();
+        let p1 = ptr.add(i + 32).cast::<__m256i>();
+        let p2 = ptr.add(i + 64).cast::<__m256i>();
+        let p3 = ptr.add(i + 96).cast::<__m256i>();
+        let v0 = _mm256_shuffle_epi8(_mm256_loadu_si256(p0), mask);
+        let v1 = _mm256_shuffle_epi8(_mm256_loadu_si256(p1), mask);
+        let v2 = _mm256_shuffle_epi8(_mm256_loadu_si256(p2), mask);
+        let v3 = _mm256_shuffle_epi8(_mm256_loadu_si256(p3), mask);
+        _mm256_storeu_si256(p0, v0);
+        _mm256_storeu_si256(p1, v1);
+        _mm256_storeu_si256(p2, v2);
+        _mm256_storeu_si256(p3, v3);
+        i += 128;
+    }
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`, so the 32-byte unaligned load/store is in bounds.
+        let p = ptr.add(i).cast::<__m256i>();
+        let v = _mm256_shuffle_epi8(_mm256_loadu_si256(p), mask);
+        _mm256_storeu_si256(p, v);
+        i += 32;
+    }
+    pair_swap_scalar(&mut buf[i..]);
 }
 
 /// Turn big-endian value bytes into `endian` order, or back, in place.
@@ -78,6 +133,7 @@ pub fn i32_at(buf: &[u8], off: usize, endian: Endian) -> i32 {
     u32_at(buf, off, endian) as i32
 }
 
+#[allow(dead_code)]
 pub fn i64_at(buf: &[u8], off: usize, endian: Endian) -> i64 {
     u64_at(buf, off, endian) as i64
 }
@@ -119,4 +175,23 @@ pub fn signature_in(buf: &[u8], off: usize) -> Option<Endian> {
 /// Rev 2 byte-order signature. `None` means the field is empty or not a known pattern.
 pub fn signature(buf: &[u8]) -> Option<Endian> {
     signature_in(buf, 3296)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_swap_matches_scalar_all_lengths() {
+        for len in 0..=260usize {
+            let input: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8)
+                .collect();
+            let mut got = input.clone();
+            let mut want = input;
+            pair_swap(&mut got);
+            pair_swap_scalar(&mut want);
+            assert_eq!(got, want, "mismatch at len={len}");
+        }
+    }
 }
