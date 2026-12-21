@@ -5,8 +5,7 @@ use rayon::prelude::*;
 use crate::error::Result;
 use crate::file::{File, ReadAt};
 use crate::ops::{
-    check_traces, encode_value, for_each_f64, header_len, invalid, stream, trace_offset, Budget,
-    OutputSpec, Round, TraceSink,
+    check_traces, encode_value, invalid, stream, Budget, OutputSpec, Round, TraceSink,
 };
 use crate::sample::{self, Samples};
 
@@ -84,7 +83,7 @@ impl Stats {
     fn of_trace(samples: &Samples) -> Self {
         let mut s = Self::empty();
         let mut sum = 0.0;
-        for_each_f64(samples, |_, x| {
+        samples.for_each_f64(|_, x| {
             if x.is_nan() {
                 s.nan += 1;
             } else if x.is_infinite() {
@@ -100,7 +99,7 @@ impl Stats {
         if s.count > 0 {
             s.mean = sum / s.count as f64;
             let mean = s.mean;
-            for_each_f64(samples, |_, x| {
+            samples.for_each_f64(|_, x| {
                 if x.is_finite() {
                     s.m2 += (x - mean) * (x - mean);
                 }
@@ -180,7 +179,7 @@ pub fn rms<R: ReadAt>(file: &File<R>, traces: &[u64]) -> Result<Vec<f64>> {
             |(raw, dec), &t| -> Result<f64> {
                 decode_into(file, t, raw, dec)?;
                 let (mut sum, mut n) = (0.0, 0u64);
-                for_each_f64(dec, |_, x| {
+                dec.for_each_f64(|_, x| {
                     if x.is_finite() {
                         sum += x * x;
                         n += 1;
@@ -271,8 +270,9 @@ pub fn clip<R: ReadAt, S: TraceSink + Send>(
     let hi_bytes = encode_value(hi, format, endian, Round::Down)?;
     let mut spec = OutputSpec::from_file(file)?;
     spec.n_traces = Some(traces.len() as u64);
-    let hl = header_len(file);
-    let ns = file.layout().n_samples as usize;
+    let layout = file.layout();
+    let hl = layout.header_len();
+    let ns = layout.n_samples as usize;
     let w = format.width();
     let changed = AtomicU64::new(0);
     sink.begin(&spec)?;
@@ -283,14 +283,14 @@ pub fn clip<R: ReadAt, S: TraceSink + Send>(
         budget,
         sink,
         |i, out| -> Result<()> {
-            file.reader().read_at(trace_offset(file, traces[i]), out)?;
+            file.reader().read_at(layout.trace_offset(traces[i]), out)?;
             let mut dec = sample::empty_samples(format, ns);
             let body = &mut out[hl..];
             if ns > 0 {
                 sample::decode_trace(body, format, endian, file.gain(), 0, ns, &mut dec);
             }
             let mut n = 0u64;
-            for_each_f64(&dec, |j, x| {
+            dec.for_each_f64(|j, x| {
                 let patch = if x < lo {
                     &lo_bytes
                 } else if x > hi {

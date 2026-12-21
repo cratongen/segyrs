@@ -36,47 +36,46 @@ impl std::fmt::Display for Endian {
     }
 }
 
-pub fn u16_at(buf: &[u8], off: usize, endian: Endian) -> u16 {
-    let b = [buf[off], buf[off + 1]];
-    match endian {
-        Endian::Big => u16::from_be_bytes(b),
-        Endian::Little | Endian::Pair => u16::from_le_bytes(b),
+/// Swap consecutive pairs of bytes in place. A trailing odd byte stays.
+pub fn pair_swap(buf: &mut [u8]) {
+    for pair in buf.chunks_exact_mut(2) {
+        pair.swap(0, 1);
     }
 }
+
+/// Turn big-endian value bytes into `endian` order, or back, in place.
+pub fn order_bytes(bytes: &mut [u8], endian: Endian) {
+    match endian {
+        Endian::Big => {}
+        Endian::Little => bytes.reverse(),
+        Endian::Pair => pair_swap(bytes),
+    }
+}
+
+macro_rules! read_uint {
+    ($($name:ident: $ty:ty, $n:literal);* $(;)?) => {$(
+        pub fn $name(buf: &[u8], off: usize, endian: Endian) -> $ty {
+            let mut b: [u8; $n] = buf[off..off + $n].try_into().unwrap();
+            match endian {
+                Endian::Big => <$ty>::from_be_bytes(b),
+                Endian::Little => <$ty>::from_le_bytes(b),
+                Endian::Pair => {
+                    pair_swap(&mut b);
+                    <$ty>::from_be_bytes(b)
+                }
+            }
+        }
+    )*};
+}
+
+read_uint!(u16_at: u16, 2; u32_at: u32, 4; u64_at: u64, 8);
 
 pub fn i16_at(buf: &[u8], off: usize, endian: Endian) -> i16 {
     u16_at(buf, off, endian) as i16
 }
 
-pub fn u32_at(buf: &[u8], off: usize, endian: Endian) -> u32 {
-    let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
-    match endian {
-        Endian::Big => u32::from_be_bytes(b),
-        Endian::Little => u32::from_le_bytes(b),
-        Endian::Pair => u32::from_be_bytes([b[1], b[0], b[3], b[2]]),
-    }
-}
-
 pub fn i32_at(buf: &[u8], off: usize, endian: Endian) -> i32 {
     u32_at(buf, off, endian) as i32
-}
-
-pub fn u64_at(buf: &[u8], off: usize, endian: Endian) -> u64 {
-    let b = [
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ];
-    match endian {
-        Endian::Big => u64::from_be_bytes(b),
-        Endian::Little => u64::from_le_bytes(b),
-        Endian::Pair => u64::from_be_bytes([b[1], b[0], b[3], b[2], b[5], b[4], b[7], b[6]]),
-    }
 }
 
 pub fn i64_at(buf: &[u8], off: usize, endian: Endian) -> i64 {
@@ -87,15 +86,37 @@ pub fn f64_at(buf: &[u8], off: usize, endian: Endian) -> f64 {
     f64::from_bits(u64_at(buf, off, endian))
 }
 
-/// Rev 2 byte-order signature. `None` means the field is empty or not a known pattern.
-pub fn signature(buf: &[u8]) -> Option<Endian> {
-    if buf.len() < 3300 {
-        return None;
-    }
-    match &buf[3296..3300] {
+macro_rules! put_word {
+    ($($name:ident: $ty:ty),* $(,)?) => {$(
+        pub fn $name(buf: &mut [u8], off: usize, value: $ty, endian: Endian) {
+            let mut b = value.to_be_bytes();
+            order_bytes(&mut b, endian);
+            buf[off..off + b.len()].copy_from_slice(&b);
+        }
+    )*};
+}
+
+put_word!(
+    put_u16: u16,
+    put_i16: i16,
+    put_u32: u32,
+    put_i32: i32,
+    put_u64: u64,
+    put_i64: i64,
+    put_f64: f64,
+);
+
+/// Rev 2 byte-order signature at `off`. `None` means empty or not a known pattern.
+pub fn signature_in(buf: &[u8], off: usize) -> Option<Endian> {
+    match buf.get(off..off + 4)? {
         [1, 2, 3, 4] => Some(Endian::Big),
         [4, 3, 2, 1] => Some(Endian::Little),
         [2, 1, 4, 3] => Some(Endian::Pair),
         _ => None,
     }
+}
+
+/// Rev 2 byte-order signature. `None` means the field is empty or not a known pattern.
+pub fn signature(buf: &[u8]) -> Option<Endian> {
+    signature_in(buf, 3296)
 }

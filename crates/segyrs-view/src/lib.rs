@@ -24,7 +24,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use segyrs::ReadAt;
-use segyrs_draw::{Dim, Source, Style};
+use segyrs_draw::{Dim, PlaneSpec, Source, Style};
+
+#[cfg(feature = "window")]
+pub(crate) const INTERRUPT_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Which presenter to use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,88 +124,38 @@ pub fn check<R: ReadAt + 'static>(
     source: &Source<R>,
     options: &ViewOptions,
 ) -> Result<(), ViewError> {
-    let dims = source.dims();
-    for (d, i) in &options.fixed {
-        let len = source.len_of(*d).ok_or(segyrs_draw::Error::NoDim {
-            dim: *d,
-            dims: dims.to_vec(),
-        })?;
-        if *i >= len {
-            return Err(segyrs_draw::Error::Index {
-                dim: *d,
-                index: *i,
-                len,
-            }
-            .into());
-        }
-    }
-    if !options.fixed.is_empty() && dims.len() - options.fixed.len() != 2 {
-        let free = dims
-            .iter()
-            .copied()
-            .filter(|d| !options.fixed.iter().any(|(f, _)| f == d))
-            .collect();
-        return Err(segyrs_draw::Error::NotTwoD {
-            free,
-            dims: dims.to_vec(),
-        }
-        .into());
-    }
+    let fixed = if options.fixed.is_empty() {
+        source.default_fixed()
+    } else {
+        options.fixed.clone()
+    };
+    let mut spec = PlaneSpec::new(fixed, 1, 1);
+    spec.live = options.live.clone();
     if let Some(w) = &options.region {
-        let fixed = if options.fixed.is_empty() {
-            source.default_fixed()
-        } else {
-            options.fixed.clone()
-        };
-        let free: Vec<Dim> = dims
-            .iter()
-            .copied()
-            .filter(|d| !fixed.iter().any(|(f, _)| f == d))
-            .collect();
-        for (dim, range, step) in [(free[0], &w.x, w.x_step), (free[1], &w.y, w.y_step)] {
-            let len = source.len_of(dim).unwrap_or(0);
-            if range.start >= range.end || range.end > len || step == 0 {
-                return Err(segyrs_draw::Error::Window {
-                    dim,
-                    len,
-                    range: range.clone(),
-                }
-                .into());
-            }
-        }
+        spec.x_range = Some(w.x.clone());
+        spec.y_range = Some(w.y.clone());
+        spec.x_step = w.x_step;
+        spec.y_step = w.y_step;
     }
-    if let Some(live) = &options.live {
-        let want = source.file().layout().n_traces as usize;
-        if live.len() != want {
-            return Err(segyrs_draw::Error::Mask {
-                got: live.len(),
-                want,
-            }
-            .into());
-        }
-    }
+    source.validate_spec(&spec)?;
     Ok(())
 }
 
 /// Open a window on `source` and block until it is closed. Returns the
 /// presenter that ran.
-#[cfg(not(feature = "window"))]
 pub fn run<R: ReadAt + 'static>(
     source: Arc<Source<R>>,
     options: ViewOptions,
 ) -> Result<Renderer, ViewError> {
-    check(&source, &options)?;
-    Err(ViewError::Disabled)
-}
-
-/// Open a window on `source` and block until it is closed. Returns the
-/// presenter that ran.
-#[cfg(feature = "window")]
-pub fn run<R: ReadAt + 'static>(
-    source: Arc<Source<R>>,
-    options: ViewOptions,
-) -> Result<Renderer, ViewError> {
-    window::run(source, options)
+    #[cfg(feature = "window")]
+    {
+        window::run(source, options)
+    }
+    #[cfg(not(feature = "window"))]
+    {
+        check(&source, &options)?;
+        Err(ViewError::Disabled)
+    }
 }
 
 /// True when wgpu finds an adapter. Creates no window and no surface.
@@ -221,8 +174,7 @@ mod window {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use eframe::egui;
-    use eframe::UserEvent;
+    use eframe::{egui, UserEvent};
     use segyrs::ReadAt;
     use segyrs_draw::Source;
     use winit::event_loop::EventLoop;
@@ -247,7 +199,7 @@ mod window {
             .unwrap_or_else(|| "panic".into())
     }
 
-    fn with_loop<T>(f: impl FnOnce(&mut EventLoop<UserEvent>) -> T) -> Result<T, ViewError> {
+    fn run_on_loop<T>(f: impl FnOnce(&mut EventLoop<UserEvent>) -> T) -> Result<T, ViewError> {
         LOOP.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
@@ -266,7 +218,10 @@ mod window {
                     })?;
                 *slot = Some(built);
             }
-            Ok(f(slot.as_mut().expect("event loop just built")))
+            catch_unwind(AssertUnwindSafe(|| {
+                f(slot.as_mut().expect("event loop just built"))
+            }))
+            .map_err(|p| ViewError::Window(panic_text(p)))
         })
     }
 
@@ -300,7 +255,7 @@ mod window {
             let flag = created.clone();
             let st = state(&source, &options);
             let interrupt = options.interrupt.clone();
-            let ran = with_loop(|el| {
+            let res = run_on_loop(|el| {
                 let native = eframe::NativeOptions {
                     viewport: egui::ViewportBuilder::default()
                         .with_title(title.clone())
@@ -325,30 +280,24 @@ mod window {
                     }),
                     el,
                 );
-                catch_unwind(AssertUnwindSafe(|| el.run_app_on_demand(&mut app)))
+                el.run_app_on_demand(&mut app)
             })?;
-            match ran {
-                Err(p) => return Err(ViewError::Window(panic_text(p))),
-                Ok(Err(e)) if created.get() => return Err(ViewError::Window(e.to_string())),
-                Ok(_) if created.get() => return Ok(Renderer::Gpu),
-                // The GPU window never came up (surface or device failed): fall back.
-                Ok(_) if options.renderer == Renderer::Gpu => {
-                    return Err(ViewError::Window("the wgpu window could not start".into()))
-                }
-                Ok(_) => {}
+            if created.get() {
+                res.map_err(|e| ViewError::Window(e.to_string()))?;
+                return Ok(Renderer::Gpu);
+            }
+            // The GPU window never came up (surface or device failed): fall back.
+            if options.renderer == Renderer::Gpu {
+                return Err(ViewError::Window("the wgpu window could not start".into()));
             }
         }
         let mut app = SoftApp::new(state(&source, &options), title);
         app.interrupt = options.interrupt.clone();
-        let ran =
-            with_loop(|el| catch_unwind(AssertUnwindSafe(|| el.run_app_on_demand(&mut app))))?;
-        match ran {
-            Err(p) => Err(ViewError::Window(panic_text(p))),
-            Ok(Err(e)) => Err(ViewError::Window(e.to_string())),
-            Ok(Ok(())) => match app.error {
-                Some(e) => Err(ViewError::NoDisplay(e)),
-                None => Ok(Renderer::Cpu),
-            },
+        run_on_loop(|el| el.run_app_on_demand(&mut app))?
+            .map_err(|e| ViewError::Window(e.to_string()))?;
+        match app.error {
+            Some(e) => Err(ViewError::NoDisplay(e)),
+            None => Ok(Renderer::Cpu),
         }
     }
 }

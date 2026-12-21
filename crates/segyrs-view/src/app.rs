@@ -8,10 +8,13 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use segyrs::ReadAt;
-use segyrs_draw::{effective_clip, Colormap, PlaneSpec, Section, Source, Wiggle};
+use segyrs_draw::{
+    effective_clip, fmt_num, wiggle_displacement, Axis, Colormap, PlaneSpec, Polarity, Section,
+    Source, Wiggle, WIGGLE_MIN_SPACING,
+};
 
 use crate::gpu::{uniforms, Grid, SectionCallback};
-use crate::state::ViewState;
+use crate::state::{NavKey, ViewState};
 
 const MARGIN_L: f32 = 64.0;
 const MARGIN_B: f32 = 36.0;
@@ -33,10 +36,8 @@ impl Worker {
         std::thread::Builder::new()
             .name("segyrs-view-read".into())
             .spawn(move || {
-                while let Ok(mut spec) = req.recv() {
-                    while let Ok(newer) = req.try_recv() {
-                        spec = newer;
-                    }
+                while let Ok(spec) = req.recv() {
+                    let spec = req.try_iter().last().unwrap_or(spec);
                     let r = source.section(&spec).map_err(|e| e.to_string());
                     if out.send((spec, r)).is_err() {
                         break;
@@ -111,11 +112,7 @@ impl<R: ReadAt + 'static> SectionApp<R> {
 
     fn poll(&mut self) {
         let Some(w) = &self.worker else { return };
-        let mut latest = None;
-        while let Ok(r) = w.rx.try_recv() {
-            latest = Some(r);
-        }
-        if let Some((spec, r)) = latest {
+        if let Some((spec, r)) = w.rx.try_iter().last() {
             if self.requested.as_ref() == Some(&spec) {
                 match r {
                     Ok(s) => self.accept(s),
@@ -127,61 +124,52 @@ impl<R: ReadAt + 'static> SectionApp<R> {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let names: Vec<String> = self.state.planes.iter().map(|p| p.name()).collect();
             let mut plane = self.state.plane;
             egui::ComboBox::from_id_salt("plane")
-                .selected_text(names[plane].clone())
+                .selected_text(self.state.planes[plane].name())
                 .show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        ui.selectable_value(&mut plane, i, n);
+                    for (i, p) in self.state.planes.iter().enumerate() {
+                        ui.selectable_value(&mut plane, i, p.name());
                     }
                 });
             self.state.set_plane(plane);
 
-            for (dim, _) in self.state.fixed() {
-                let len = self.state.len_of(dim);
-                let mut i = self.state.index_of(dim);
+            for (dim, mut i) in self.state.fixed() {
+                let max = self.state.len_of(dim).saturating_sub(1);
                 ui.separator();
                 ui.label(dim.as_str());
                 if ui.small_button("<").clicked() {
                     i = i.saturating_sub(1);
                 }
-                ui.add(egui::DragValue::new(&mut i).range(0..=len.saturating_sub(1)));
+                ui.add(egui::DragValue::new(&mut i).range(0..=max));
                 if ui.small_button(">").clicked() {
                     i += 1;
                 }
                 self.state.set_index(dim, i);
-                let coord = self
-                    .state
-                    .source
-                    .coords(dim)
-                    .map(|c| c[self.state.index_of(dim)]);
-                if let Some(c) = coord {
-                    ui.weak(format!("= {c}"));
+                if let Some(c) = self.state.source.coords(dim) {
+                    ui.weak(format!("= {}", c[self.state.index_of(dim)]));
                 }
             }
 
             ui.separator();
             let mut auto = self.state.style.clip.is_none();
             ui.checkbox(&mut auto, "clip p98");
-            if !auto {
+            self.state.style.clip = (!auto).then(|| {
                 let speed = self.clip_text.abs().max(1e-6) * 0.01;
                 ui.add(
                     egui::DragValue::new(&mut self.clip_text)
                         .speed(speed)
                         .range(f32::MIN_POSITIVE..=f32::MAX),
                 );
-                self.state.style.clip = Some(self.clip_text);
-            } else {
-                self.state.style.clip = None;
-            }
+                self.clip_text
+            });
             ui.label("gain");
             ui.add(
                 egui::DragValue::new(&mut self.state.style.gain)
                     .speed(0.02)
                     .range(0.01..=1000.0),
             );
-            let mut rev = self.state.style.polarity == segyrs_draw::Polarity::Reversed;
+            let mut rev = self.state.style.polarity == Polarity::Reversed;
             if ui.checkbox(&mut rev, "reverse").changed() {
                 self.state.flip_polarity();
             }
@@ -193,19 +181,11 @@ impl<R: ReadAt + 'static> SectionApp<R> {
                     }
                 });
             egui::ComboBox::from_id_salt("wiggle")
-                .selected_text(match self.state.style.wiggle {
-                    Wiggle::Off => "no wiggle",
-                    Wiggle::Line => "wiggle",
-                    Wiggle::Area => "wiggle + area",
-                })
+                .selected_text(wiggle_label(self.state.style.wiggle))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.state.style.wiggle, Wiggle::Off, "no wiggle");
-                    ui.selectable_value(&mut self.state.style.wiggle, Wiggle::Line, "wiggle");
-                    ui.selectable_value(
-                        &mut self.state.style.wiggle,
-                        Wiggle::Area,
-                        "wiggle + area",
-                    );
+                    for w in [Wiggle::Off, Wiggle::Line, Wiggle::Area] {
+                        ui.selectable_value(&mut self.state.style.wiggle, w, wiggle_label(w));
+                    }
                 });
             ui.checkbox(&mut self.linear, "linear");
             if ui.button("reset zoom").clicked() {
@@ -215,21 +195,19 @@ impl<R: ReadAt + 'static> SectionApp<R> {
     }
 
     fn keys(&mut self, ui: &egui::Ui) {
-        let (left, right, page_up, page_down) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::ArrowLeft),
-                i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::PageUp),
-                i.key_pressed(egui::Key::PageDown),
-            )
+        const KEYS: [(egui::Key, NavKey); 4] = [
+            (egui::Key::ArrowLeft, NavKey::Left),
+            (egui::Key::ArrowRight, NavKey::Right),
+            (egui::Key::PageDown, NavKey::PageDown),
+            (egui::Key::PageUp, NavKey::PageUp),
+        ];
+        ui.input(|i| {
+            for (k, nav) in KEYS {
+                if i.key_pressed(k) {
+                    self.state.step(nav as i64);
+                }
+            }
         });
-        let step = if page_up || page_down { 10 } else { 1 };
-        if left || page_down {
-            self.state.step(-step);
-        }
-        if right || page_up {
-            self.state.step(step);
-        }
     }
 
     /// The whole window for one frame. Testable with a bare `egui::Context`.
@@ -238,19 +216,15 @@ impl<R: ReadAt + 'static> SectionApp<R> {
             if (stop.0)() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(200));
+            ui.ctx().request_repaint_after(crate::INTERRUPT_POLL);
         }
         self.poll();
         self.keys(ui);
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(e) = &self.state.error {
-                    ui.colored_label(Color32::RED, e);
-                } else {
-                    ui.label(&self.readout);
-                }
+            ui.horizontal(|ui| match &self.state.error {
+                Some(e) => ui.colored_label(Color32::RED, e),
+                None => ui.label(&self.readout),
             });
         });
         egui::CentralPanel::default().show(ui, |ui| self.plot(ui));
@@ -266,11 +240,10 @@ impl<R: ReadAt + 'static> SectionApp<R> {
             return;
         }
         let ppp = ui.ctx().pixels_per_point();
-        let pixels = (
+        self.request((
             (rect.width() * ppp).round() as usize,
             (rect.height() * ppp).round() as usize,
-        );
-        self.request(pixels);
+        ));
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
 
         // Zoom with the wheel around the cursor, pan by dragging, reset on double click.
@@ -278,8 +251,9 @@ impl<R: ReadAt + 'static> SectionApp<R> {
             let f = ((p - rect.min) / rect.size()).clamp(Vec2::ZERO, Vec2::splat(1.0));
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0.0 {
-                let factor = (-(scroll as f64) / 200.0).exp();
-                self.state.zoom.zoom(factor, f.x as f64, f.y as f64);
+                self.state
+                    .zoom
+                    .zoom((-(scroll as f64) / 200.0).exp(), f.x as f64, f.y as f64);
             }
         }
         if resp.dragged() {
@@ -302,12 +276,11 @@ impl<R: ReadAt + 'static> SectionApp<R> {
         };
         let clip = effective_clip(&section, &self.state.style);
         if let Some(grid) = &self.grid {
-            let u = uniforms(clip, &self.state.style, self.linear);
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 SectionCallback {
                     grid: grid.clone(),
-                    uniforms: u,
+                    uniforms: uniforms(clip, &self.state.style, self.linear),
                 },
             ));
         }
@@ -340,113 +313,93 @@ impl<R: ReadAt + 'static> SectionApp<R> {
             return;
         }
         let spacing = rect.width() / s.width as f32;
-        if spacing < 3.0 {
+        if spacing < WIGGLE_MIN_SPACING {
             return;
         }
         let exc = self.state.style.xcur * spacing;
-        let sign = self.state.style.polarity.sign();
-        let ink = Stroke::new(1.0, Color32::BLACK);
+        let flip = self.state.style.polarity == Polarity::Reversed;
+        let row_h = rect.height() / s.height as f32;
+        let painter = ui.painter();
         for c in 0..s.width {
             let xc = rect.min.x + (c as f32 + 0.5) * spacing;
             let pts: Vec<Pos2> = (0..s.height)
                 .map(|r| {
-                    let v = s.value(c, r);
-                    let dx = if v.is_nan() {
-                        0.0
-                    } else {
-                        (v * sign / clip).clamp(-1.0, 1.0) * exc
-                    };
-                    Pos2::new(
-                        xc + dx,
-                        rect.min.y + (r as f32 + 0.5) * rect.height() / s.height as f32,
-                    )
+                    let dx = wiggle_displacement(s.value(c, r), clip, exc, flip);
+                    Pos2::new(xc + dx, rect.min.y + (r as f32 + 0.5) * row_h)
                 })
                 .collect();
             if self.state.style.wiggle == Wiggle::Area {
-                for p in &pts {
-                    if p.x > xc {
-                        let h = rect.height() / s.height as f32;
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(xc, p.y - h / 2.0),
-                                Pos2::new(p.x, p.y + h / 2.0),
-                            ),
-                            0.0,
-                            Color32::BLACK,
-                        );
-                    }
+                for p in pts.iter().filter(|p| p.x > xc) {
+                    let r = Rect::from_min_max(
+                        Pos2::new(xc, p.y - row_h * 0.5),
+                        Pos2::new(p.x, p.y + row_h * 0.5),
+                    );
+                    painter.rect_filled(r, 0.0, Color32::BLACK);
                 }
             }
-            ui.painter().add(egui::Shape::line(pts, ink));
+            painter.add(egui::Shape::line(pts, Stroke::new(1.0, Color32::BLACK)));
         }
     }
 
     fn axes(&self, ui: &egui::Ui, rect: Rect, s: &Section) {
         let painter = ui.painter();
         let ink = ui.visuals().text_color();
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, ink), egui::StrokeKind::Outside);
+        let stroke = Stroke::new(1.0, ink);
         let font = egui::FontId::monospace(11.0);
-        let tick = |a: &segyrs_draw::Axis, n: usize| -> Vec<(f32, String)> {
-            let len = a.labels.len();
-            let k = n.clamp(2, len.max(2));
-            (0..k)
-                .map(|i| {
-                    let p = if k == 1 { 0 } else { i * (len - 1) / (k - 1) };
-                    ((p as f32 + 0.5) / len as f32, fmt(a.labels[p]))
-                })
-                .collect()
-        };
-        for (f, label) in tick(&s.x, (rect.width() / 90.0) as usize) {
+        let text = |pos, align, label: &str| painter.text(pos, align, label, font.clone(), ink);
+        painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Outside);
+        for (f, label) in ticks(&s.x, (rect.width() / 90.0) as usize) {
             let x = rect.min.x + f * rect.width();
             painter.line_segment(
                 [Pos2::new(x, rect.max.y), Pos2::new(x, rect.max.y + 4.0)],
-                Stroke::new(1.0, ink),
+                stroke,
             );
-            painter.text(
+            text(
                 Pos2::new(x, rect.max.y + 5.0),
                 egui::Align2::CENTER_TOP,
-                label,
-                font.clone(),
-                ink,
+                &label,
             );
         }
-        for (f, label) in tick(&s.y, (rect.height() / 50.0) as usize) {
+        for (f, label) in ticks(&s.y, (rect.height() / 50.0) as usize) {
             let y = rect.min.y + f * rect.height();
             painter.line_segment(
                 [Pos2::new(rect.min.x - 4.0, y), Pos2::new(rect.min.x, y)],
-                Stroke::new(1.0, ink),
+                stroke,
             );
-            painter.text(
+            text(
                 Pos2::new(rect.min.x - 6.0, y),
                 egui::Align2::RIGHT_CENTER,
-                label,
-                font.clone(),
-                ink,
+                &label,
             );
         }
-        painter.text(
+        text(
             Pos2::new(rect.center().x, rect.max.y + 20.0),
             egui::Align2::CENTER_TOP,
             &s.x.name,
-            font.clone(),
-            ink,
         );
-        painter.text(
+        text(
             Pos2::new(rect.min.x - MARGIN_L + 2.0, rect.min.y - MARGIN_T),
             egui::Align2::LEFT_TOP,
             &s.y.name,
-            font,
-            ink,
         );
     }
 }
 
-fn fmt(v: f64) -> String {
-    if v.fract() == 0.0 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v:.2}")
+fn wiggle_label(w: Wiggle) -> &'static str {
+    match w {
+        Wiggle::Off => "no wiggle",
+        Wiggle::Line => "wiggle",
+        Wiggle::Area => "wiggle + area",
     }
+}
+
+fn ticks(a: &Axis, n: usize) -> impl Iterator<Item = (f32, String)> + '_ {
+    let len = a.labels.len();
+    let k = n.clamp(2, len.max(2));
+    (0..k).map(move |i| {
+        let p = i * (len - 1) / (k - 1);
+        ((p as f32 + 0.5) / len as f32, fmt_num(a.labels[p]))
+    })
 }
 
 impl<R: ReadAt + 'static> eframe::App for SectionApp<R> {

@@ -9,13 +9,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::Result;
 
-/// Removes the temp file unless the publish reached the rename.
-pub(super) struct TempGuard {
-    pub(super) path: PathBuf,
-    pub(super) armed: bool,
+/// Temp file beside the destination, removed on drop unless committed.
+pub(super) struct TempFile {
+    path: PathBuf,
+    armed: bool,
 }
 
-impl Drop for TempGuard {
+impl TempFile {
+    pub(super) fn create(dest: &Path) -> Result<(Self, FsFile)> {
+        let path = temp_path(dest);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(crate::error::Error::path("write", dest))?;
+        Ok((Self { path, armed: true }, file))
+    }
+
+    pub(super) fn commit(mut self, file: FsFile, dest: &Path, sync: bool) -> Result<()> {
+        if sync {
+            file.sync_data()?;
+        }
+        drop(file);
+        fs::rename(&self.path, dest).map_err(crate::error::Error::path("write", dest))?;
+        self.armed = false;
+        if sync {
+            sync_dir(&parent_dir(dest))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
     fn drop(&mut self) {
         if self.armed {
             let _ = fs::remove_file(&self.path);
@@ -23,7 +49,7 @@ impl Drop for TempGuard {
     }
 }
 
-pub(super) fn temp_path(dest: &Path) -> PathBuf {
+fn temp_path(dest: &Path) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = parent_dir(dest);
     let name = dest
@@ -41,7 +67,7 @@ pub(super) fn temp_path(dest: &Path) -> PathBuf {
     ))
 }
 
-pub(super) fn parent_dir(dest: &Path) -> PathBuf {
+fn parent_dir(dest: &Path) -> PathBuf {
     match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -58,17 +84,7 @@ pub(crate) fn publish(
     sync: bool,
     body: impl FnOnce(&FsFile) -> Result<()>,
 ) -> Result<()> {
-    let tmp = temp_path(dest);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(crate::error::Error::path("write", dest))?;
-    let mut guard = TempGuard {
-        path: tmp.clone(),
-        armed: true,
-    };
+    let (tmp, file) = TempFile::create(dest)?;
     preallocate(&file, len)?;
     body(&file)?;
     let written = file.metadata()?.len();
@@ -77,20 +93,11 @@ pub(crate) fn publish(
             io::Error::other(format!("writer produced {written} bytes, expected {len}")).into(),
         );
     }
-    if sync {
-        file.sync_data()?;
-    }
-    drop(file);
-    fs::rename(&tmp, dest).map_err(crate::error::Error::path("write", dest))?;
-    guard.armed = false;
-    if sync {
-        sync_dir(&parent_dir(dest))?;
-    }
-    Ok(())
+    tmp.commit(file, dest, sync)
 }
 
 /// `fsync` a directory so a rename inside it is durable.
-pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         FsFile::open(dir)?.sync_all()?;

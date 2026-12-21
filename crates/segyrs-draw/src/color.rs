@@ -71,26 +71,24 @@ impl Colormap {
 pub fn lut_rows() -> &'static [[[u8; 4]; 256]; 3] {
     static ROWS: OnceLock<[[[u8; 4]; 256]; 3]> = OnceLock::new();
     ROWS.get_or_init(|| {
-        let mut rows = [[[0u8; 4]; 256]; 3];
-        for map in Colormap::ALL {
+        Colormap::ALL.map(|map| {
             let a = map.anchors();
-            for (i, px) in rows[map.row()].iter_mut().enumerate() {
+            std::array::from_fn(|i| {
                 let t = i as f32 / 255.0;
                 let k = a
                     .windows(2)
                     .position(|w| t <= w[1].0)
                     .unwrap_or(a.len() - 2);
-                let (t0, c0) = a[k];
-                let (t1, c1) = a[k + 1];
+                let ((t0, c0), (t1, c1)) = (a[k], a[k + 1]);
                 let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
-                for ch in 0..3 {
-                    let v = c0[ch] + (c1[ch] - c0[ch]) * f;
-                    px[ch] = (v * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-                px[3] = 255;
-            }
-        }
-        rows
+                let ch = |j: usize| {
+                    ((c0[j] + (c1[j] - c0[j]) * f) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                [ch(0), ch(1), ch(2), 255]
+            })
+        })
     })
 }
 
@@ -105,9 +103,10 @@ pub enum Polarity {
 
 impl Polarity {
     pub fn sign(self) -> f32 {
-        match self {
-            Self::Normal => 1.0,
-            Self::Reversed => -1.0,
+        if self == Self::Normal {
+            1.0
+        } else {
+            -1.0
         }
     }
 }
@@ -161,11 +160,10 @@ impl Default for Style {
 /// NaN has no index.
 #[inline]
 pub fn lut_index(v: f32, clip: f32, polarity: Polarity) -> Option<u8> {
-    if v.is_nan() {
-        return None;
-    }
-    let t = ((v * polarity.sign() / clip) + 1.0) * 0.5;
-    Some((t.clamp(0.0, 1.0) * 255.0).round() as u8)
+    (!v.is_nan()).then(|| {
+        let t = ((v * polarity.sign() / clip) + 1.0) * 0.5;
+        (t.clamp(0.0, 1.0) * 255.0).round() as u8
+    })
 }
 
 #[cfg(test)]

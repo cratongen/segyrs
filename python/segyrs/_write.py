@@ -11,26 +11,13 @@ import numpy as np
 
 from . import _segyrs
 from ._protocol import prepare
+from ._volume import _SCALCO, _SCALEL, _file_order, _scaled, _standard_fields
 
 if TYPE_CHECKING:
     from ._volume import Volume
 
 # Coordinate words and the scalar word that scales them (X-24, X-05).
-_SCALED_BY = {
-    **{n: "scalco" for n in ("cdp_x", "cdp_y", "source_x", "source_y", "group_x", "group_y")},
-    **{
-        n: "scalel"
-        for n in ("group_elev", "source_elev", "source_depth", "group_datum", "source_datum")
-    },
-}
-
-
-def _fields() -> dict[str, tuple[int, str]]:
-    fields = {name: (byte, dtype) for name, byte, dtype in _segyrs.File.standard_fields()}
-    fields.setdefault("inline", (189, "int32"))
-    fields.setdefault("crossline", (193, "int32"))
-    fields.setdefault("offset", (37, "int32"))
-    return fields
+_SCALED_BY = {**dict.fromkeys(_SCALCO, "scalco"), **dict.fromkeys(_SCALEL, "scalel")}
 
 
 def _field(key: Any, fields: Mapping[str, tuple[int, str]]) -> tuple[int, str, str]:
@@ -70,13 +57,15 @@ def _overlay(key: Any, values: Any, n: int, fields, scalars=None) -> tuple:
 
 def _overlays(headers: Mapping[Any, Any], n: int) -> list[tuple]:
     """Overlays for ``create``: float coordinates are scaled by ``scalco``/``scalel`` when given."""
-    fields = _fields()
+    fields = _standard_fields()
     out = []
     for key, values in headers.items():
         scalar = _SCALED_BY.get(key) if isinstance(key, str) else None
-        scalars = None
-        if scalar in headers and np.asarray(values).dtype.kind == "f":
-            scalars = _values(headers[scalar], n, scalar)
+        scalars = (
+            _values(headers[scalar], n, scalar)
+            if scalar in headers and np.asarray(values).dtype.kind == "f"
+            else None
+        )
         out.append(_overlay(key, values, n, fields, scalars))
     return out
 
@@ -199,17 +188,11 @@ def create(
     prepared = prepare(data, sample_interval_us)
     length_unit = None
     if prepared is not None:
-        if inline is not None or crossline is not None or offset is not None or headers is not None:
+        if any(x is not None for x in (inline, crossline, offset, headers)):
             raise _segyrs.SegyrsValueError(
                 "inline, crossline, offset and headers come from the protocol object"
             )
-        data = prepared.data
-        sample_interval_us = prepared.interval_us
-        inline = prepared.inline
-        crossline = prepared.crossline
-        offset = prepared.offset
-        headers = prepared.headers
-        length_unit = prepared.length_unit
+        data, sample_interval_us, inline, crossline, offset, headers, length_unit = prepared
     elif sample_interval_us is None:
         raise TypeError("create() missing required keyword-only argument: 'sample_interval_us'")
     data = np.asarray(data)
@@ -222,31 +205,26 @@ def create(
         )
     lead = data.shape[:-1]
     n = int(np.prod(lead, dtype=np.int64))
-    labels: dict[str, Any] = {}
+    given = {"inline": inline, "crossline": crossline, "offset": offset}
     if data.ndim == 2:
-        for name, v in (("inline", inline), ("crossline", crossline), ("offset", offset)):
-            if v is not None:
-                labels[name] = v
+        labels: dict[str, Any] = {k: v for k, v in given.items() if v is not None}
     else:
         names = ("inline", "crossline", "offset")[: data.ndim - 1]
-        given = {"inline": inline, "crossline": crossline, "offset": offset}
         axes = []
-        for i, name in enumerate(names):
-            size = lead[i]
+        for size, name in zip(lead, names, strict=True):
             ax = np.arange(1, size + 1) if given[name] is None else np.asarray(given[name])
             if ax.shape != (size,):
                 raise ValueError(f"{name} labels: {ax.size} for an axis of {size}")
             axes.append(ax)
         grids = np.meshgrid(*axes, indexing="ij")
-        labels = {name: grids[i].reshape(-1) for i, name in enumerate(names)}
+        labels = {name: g.reshape(-1) for name, g in zip(names, grids, strict=True)}
         if data.ndim == 3 and offset is not None:
             labels["offset"] = offset
-    merged: dict[Any, Any] = dict(labels)
-    merged.update(headers or {})
-    samples = np.ascontiguousarray(data.reshape(n, data.shape[-1]))
+    merged: dict[Any, Any] = {**labels, **(headers or {})}
+    dest = os.fspath(path)
     written = _segyrs.create(
-        os.fspath(path),
-        samples,
+        dest,
+        np.ascontiguousarray(data.reshape(n, data.shape[-1])),
         int(sample_interval_us),
         sample_format,
         endian=endian,
@@ -254,7 +232,7 @@ def create(
         text=_cards(text),
         sync=sync,
     )
-    _stamp_length_unit(os.fspath(path), length_unit)
+    _stamp_length_unit(dest, length_unit)
     return written
 
 
@@ -280,45 +258,35 @@ def to_segy(
     sync: bool = True,
 ) -> int:
     """Body of :meth:`Volume.to_segy`. Returns the number of traces or bytes written."""
-    from ._volume import _file_order
-
     file = vol._src.file
     traces = _file_order(vol)
     start, stop = _window(vol)
     if stop <= start or not len(traces):
         raise ValueError("nothing to write: the selection is empty")
+    dest = os.fspath(path)
     same_format = sample_format in (None, file.sample_format, str(file.binary_format_code))
     same_endian = endian in (None, file.source_endian)
     if same_format and same_endian:
         # M3 crop streams raw trace bytes through the M2 FileSink: IBM stays IBM
         # bit for bit, the delay moves with the window (S-36), memory follows `budget`.
         return _segyrs.crop(
-            file,
-            os.fspath(path),
-            traces,
-            start,
-            stop,
-            rezero_time=rezero_time,
-            budget=budget,
-            sync=sync,
+            file, dest, traces, start, stop, rezero_time=rezero_time, budget=budget, sync=sync
         )
     overlays = []
-    if rezero_time or start:
+    if rezero_time:
+        overlays.append((109, "int16", "delay", np.zeros(len(traces), np.int64), None))
+    elif start:
         h = vol._src.headers()
-        flat = traces
-        if rezero_time:
-            overlays.append((109, "int16", "delay", np.zeros(len(flat), np.int64), None))
-        else:
-            from ._volume import _scaled
-
-            dt_ms = file.sample_interval_us / 1000.0
-            delay = _scaled(h["delay"][flat], h["time_scalar"][flat]) + start * dt_ms
-            scal = np.ascontiguousarray(h["time_scalar"][flat], dtype=np.int16)
-            overlays.append((109, "int16", "delay", np.ascontiguousarray(delay), scal))
+        delay = (
+            _scaled(h["delay"][traces], h["time_scalar"][traces])
+            + start * file.sample_interval_us / 1000.0
+        )
+        scal = np.ascontiguousarray(h["time_scalar"][traces], dtype=np.int16)
+        overlays.append((109, "int16", "delay", np.ascontiguousarray(delay), scal))
     root = vol._root and start == 0 and stop == file.n_samples
     return _segyrs.write_from(
         file,
-        os.fspath(path),
+        dest,
         traces=None if root else traces,
         first_sample=start,
         n_samples=stop - start,
@@ -399,7 +367,7 @@ class Editor:
             The file is not SEG-Y that segyrs can edit.
         """
         self._ed = _segyrs.Editor(os.fspath(path))
-        self._fields = _fields()
+        self._fields = _standard_fields()
 
     def __enter__(self) -> Editor:
         """Return the editor for a ``with`` block.
@@ -551,13 +519,15 @@ class Editor:
         >>> segyrs.open("new.sgy").coords["cdp_x"].ravel()[:2]
         array([100.5 , 200.25])
         """
-        scalars = scalars or {}
-        idx = None
-        n = self.n_traces
-        if traces is not None:
-            idx = np.ascontiguousarray(np.asarray(traces).reshape(-1), dtype=np.int64)
-            n = len(idx)
-        overlays = [_overlay(k, v, n, self._fields, scalars.get(k)) for k, v in values.items()]
+        idx = (
+            None
+            if traces is None
+            else np.ascontiguousarray(np.asarray(traces).reshape(-1), dtype=np.int64)
+        )
+        n = self.n_traces if idx is None else len(idx)
+        overlays = [
+            _overlay(k, v, n, self._fields, (scalars or {}).get(k)) for k, v in values.items()
+        ]
         self._ed.write_header_columns(overlays, idx)
 
     def write_traces(self, samples: Any, first: int = 0) -> None:

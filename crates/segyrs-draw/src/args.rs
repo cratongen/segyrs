@@ -39,10 +39,8 @@ pub fn style_from_names(
     if wiggle_every == 0 {
         return Err("wiggle_every must be at least 1".into());
     }
-    if let Some(c) = clip {
-        if !(c.is_finite() && c > 0.0) {
-            return Err(format!("clip {c} is not a positive finite number"));
-        }
+    if let Some(c) = clip.filter(|c| !(c.is_finite() && *c > 0.0)) {
+        return Err(format!("clip {c} is not a positive finite number"));
     }
     Ok(Style {
         clip,
@@ -85,15 +83,15 @@ pub fn resolve_plane<R: ReadAt + 'static>(
         .collect::<Result<_, String>>()?;
     let mut free: Vec<(Dim, Window)> = ranges
         .iter()
-        .map(|(d, a, b, s)| {
-            if *s == 0 {
+        .map(|(d, a, b, step)| {
+            if *step == 0 {
                 return Err(format!("{d} step must be at least 1"));
             }
             Ok((
                 dim(d)?,
                 Window {
                     range: *a..*b,
-                    step: *s,
+                    step: *step,
                 },
             ))
         })
@@ -107,8 +105,7 @@ pub fn resolve_plane<R: ReadAt + 'static>(
             fixed.push((d, r.range.start));
         }
     }
-    let order = |d: Dim| src.dims().iter().position(|x| *x == d);
-    free.sort_by_key(|(d, _)| order(*d));
+    free.sort_by_key(|(d, _)| src.dims().iter().position(|x| x == d));
     Ok((fixed, free.into_iter().map(|(_, r)| r).collect()))
 }
 
@@ -119,18 +116,15 @@ mod tests {
     #[test]
     fn style_names_are_checked() {
         assert!(style_from_names(None, "grey", "normal", 1.0, "off", 1, true).is_ok());
-        let bad = [
-            style_from_names(None, "jet", "normal", 1.0, "off", 1, true),
-            style_from_names(None, "grey", "up", 1.0, "off", 1, true),
-            style_from_names(None, "grey", "normal", 1.0, "dots", 1, true),
-            style_from_names(None, "grey", "normal", 1.0, "off", 0, true),
-            style_from_names(Some(-1.0), "grey", "normal", 1.0, "off", 1, true),
-        ];
-        for (err, word) in bad
-            .into_iter()
-            .zip(["jet", "up", "dots", "wiggle_every", "clip"])
-        {
-            assert!(err.unwrap_err().contains(word));
+        for (clip, cmap, pol, wig, every, word) in [
+            (None, "jet", "normal", "off", 1, "jet"),
+            (None, "grey", "up", "off", 1, "up"),
+            (None, "grey", "normal", "dots", 1, "dots"),
+            (None, "grey", "normal", "off", 0, "wiggle_every"),
+            (Some(-1.0), "grey", "normal", "off", 1, "clip"),
+        ] {
+            let err = style_from_names(clip, cmap, pol, 1.0, wig, every, true).unwrap_err();
+            assert!(err.contains(word));
         }
     }
 }

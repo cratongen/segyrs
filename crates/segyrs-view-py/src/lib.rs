@@ -15,43 +15,30 @@ use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyType};
 
-use segyrs::bridge::{open_options, python_error, ForeignReader, RawReader, CAPSULE_NAME};
+use segyrs::bridge::{open_options, ForeignReader, RawReader, CAPSULE_NAME};
 use segyrs::ReadAt;
-use segyrs_draw::{resolve_plane, style_from_names, Source};
+use segyrs_draw::{error_kind, resolve_plane, style_from_names, Source};
 use segyrs_view::{Interrupt, Region, Renderer, ViewError, ViewOptions};
 
-fn raise(class: &str, msg: String) -> PyErr {
-    Python::attach(|py| {
+fn raise((class, msg): (&str, String)) -> PyErr {
+    Python::attach(|py| -> PyResult<PyErr> {
         let ty = py
-            .import("segyrs._segyrs")
-            .and_then(|m| m.getattr(class))
-            .and_then(|t| Ok(t.cast_into::<PyType>()?));
-        match ty {
-            Ok(ty) => PyErr::from_type(ty, (msg,)),
-            Err(e) => e,
-        }
+            .import("segyrs._segyrs")?
+            .getattr(class)?
+            .cast_into::<PyType>()?;
+        Ok(PyErr::from_type(ty, (msg,)))
     })
-}
-
-fn core_err(err: segyrs::Error) -> PyErr {
-    let (class, msg) = python_error(&err);
-    raise(class, msg)
+    .unwrap_or_else(std::convert::identity)
 }
 
 fn draw_err(err: segyrs_draw::Error) -> PyErr {
-    match err {
-        segyrs_draw::Error::Core(e) => core_err(e),
-        e @ segyrs_draw::Error::UnsortedCoordinate { .. } => {
-            raise("UnsortedCoordinate", e.to_string())
-        }
-        e => raise("SegyrsError", e.to_string()),
-    }
+    raise(error_kind(&err))
 }
 
 fn view_err(err: ViewError) -> PyErr {
     match err {
         ViewError::Draw(e) => draw_err(e),
-        e => raise("SegyrsError", e.to_string()),
+        e => raise(("SegyrsError", e.to_string())),
     }
 }
 
@@ -125,17 +112,19 @@ fn view(
     };
     let reader = foreign(&reader)?;
     let len = reader.len();
-    let file = py
-        .detach(|| {
-            segyrs::File::from_reader_scan(Arc::new(reader) as Arc<dyn ReadAt>, len, &options, scan)
-        })
-        .map_err(core_err)?;
     let src = py
-        .detach(|| Source::from_file(Box::new(file)))
-        .map_err(draw_err)?
-        .depth(depth);
+        .detach(|| -> segyrs_draw::Result<_> {
+            let file = segyrs::File::from_reader_scan(
+                Arc::new(reader) as Arc<dyn ReadAt>,
+                len,
+                &options,
+                scan,
+            )?;
+            Ok(Source::from_file(Box::new(file))?.depth(depth))
+        })
+        .map_err(draw_err)?;
     let (fixed, windows) = resolve_plane(&src, &fixed, &ranges).map_err(PyValueError::new_err)?;
-    let region = match &windows[..] {
+    let region = match windows.as_slice() {
         [x, y] => Some(Region {
             x: x.range.clone(),
             y: y.range.clone(),
@@ -161,9 +150,8 @@ fn view(
             stop
         }))),
     };
-    let src = Arc::new(src);
     let ran = py
-        .detach(|| segyrs_view::run(src, options))
+        .detach(|| segyrs_view::run(Arc::new(src), options))
         .map_err(view_err)?;
     if hit.load(Ordering::Relaxed) {
         return Err(PyKeyboardInterrupt::new_err("viewer closed by Ctrl-C"));
@@ -176,6 +164,5 @@ fn view(
 
 #[pymodule]
 fn _segyrs_view(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(view, m)?)?;
-    Ok(())
+    m.add_function(wrap_pyfunction!(view, m)?)
 }

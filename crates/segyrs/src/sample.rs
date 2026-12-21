@@ -1,4 +1,4 @@
-use crate::endian::Endian;
+use crate::endian::{self, Endian};
 
 /// SEG-Y sample format codes from rev 0 through rev 2.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,99 +19,82 @@ pub enum SampleFormat {
     Uint8,
 }
 
-impl SampleFormat {
-    pub fn from_code(code: u16) -> Option<Self> {
-        Some(match code {
-            1 => Self::IbmFloat32,
-            2 => Self::Int32,
-            3 => Self::Int16,
-            4 => Self::FixedGain,
-            5 => Self::IeeeFloat32,
-            6 => Self::IeeeFloat64,
-            7 => Self::Int24,
-            8 => Self::Int8,
-            9 => Self::Int64,
-            10 => Self::Uint32,
-            11 => Self::Uint16,
-            12 => Self::Uint64,
-            15 => Self::Uint24,
-            16 => Self::Uint8,
-            _ => return None,
-        })
-    }
-
-    pub fn code(self) -> u16 {
-        match self {
-            Self::IbmFloat32 => 1,
-            Self::Int32 => 2,
-            Self::Int16 => 3,
-            Self::FixedGain => 4,
-            Self::IeeeFloat32 => 5,
-            Self::IeeeFloat64 => 6,
-            Self::Int24 => 7,
-            Self::Int8 => 8,
-            Self::Int64 => 9,
-            Self::Uint32 => 10,
-            Self::Uint16 => 11,
-            Self::Uint64 => 12,
-            Self::Uint24 => 15,
-            Self::Uint8 => 16,
-        }
-    }
-
-    pub fn width(self) -> usize {
-        match self {
-            Self::IbmFloat32 | Self::Int32 | Self::FixedGain | Self::IeeeFloat32 | Self::Uint32 => {
-                4
+macro_rules! sample_formats {
+    ($($var:ident => ($code:literal, $width:literal, $name:literal, $dtype:literal)),* $(,)?) => {
+        impl SampleFormat {
+            pub fn from_code(code: u16) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$var),)*
+                    _ => None,
+                }
             }
-            Self::Int16 | Self::Uint16 => 2,
-            Self::IeeeFloat64 | Self::Int64 | Self::Uint64 => 8,
-            Self::Int24 | Self::Uint24 => 3,
-            Self::Int8 | Self::Uint8 => 1,
-        }
-    }
 
-    /// Name stored on the Dataset. IBM stays a float32 with this label, not a silent cast.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::IbmFloat32 => "ibm_float32",
-            Self::Int32 => "int32",
-            Self::Int16 => "int16",
-            Self::FixedGain => "fixed_point_gain",
-            Self::IeeeFloat32 => "ieee_float32",
-            Self::IeeeFloat64 => "ieee_float64",
-            Self::Int24 => "int24",
-            Self::Int8 => "int8",
-            Self::Int64 => "int64",
-            Self::Uint32 => "uint32",
-            Self::Uint16 => "uint16",
-            Self::Uint64 => "uint64",
-            Self::Uint24 => "uint24",
-            Self::Uint8 => "uint8",
-        }
-    }
+            pub fn code(self) -> u16 {
+                match self {
+                    $(Self::$var => $code,)*
+                }
+            }
 
-    pub fn parse(text: &str) -> Option<Self> {
-        let code = match text {
-            "1" | "ibm" | "ibm32" | "ibm_float32" => 1,
-            "2" | "int32" => 2,
-            "3" | "int16" => 3,
-            "4" | "fixed_point_gain" | "gain" => 4,
-            "5" | "ieee32" | "ieee_float32" | "float32" => 5,
-            "6" | "ieee64" | "ieee_float64" | "float64" => 6,
-            "7" | "int24" => 7,
-            "8" | "int8" => 8,
-            "9" | "int64" => 9,
-            "10" | "uint32" => 10,
-            "11" | "uint16" => 11,
-            "12" | "uint64" => 12,
-            "15" | "uint24" => 15,
-            "16" | "uint8" => 16,
-            _ => return None,
-        };
-        Self::from_code(code)
-    }
+            pub fn width(self) -> usize {
+                match self {
+                    $(Self::$var => $width,)*
+                }
+            }
+
+            /// Name stored on the Dataset. IBM stays a float32 with this label, not a silent cast.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$var => $name,)*
+                }
+            }
+
+            /// NumPy / Zarr element dtype name for the decoded samples of this format.
+            pub fn numpy_dtype(self) -> &'static str {
+                match self {
+                    $(Self::$var => $dtype,)*
+                }
+            }
+
+            pub fn parse(text: &str) -> Option<Self> {
+                let code = match text {
+                    "1" | "ibm" | "ibm32" | "ibm_float32" => 1,
+                    "2" | "int32" => 2,
+                    "3" | "int16" => 3,
+                    "4" | "fixed_point_gain" | "gain" => 4,
+                    "5" | "ieee32" | "ieee_float32" | "float32" => 5,
+                    "6" | "ieee64" | "ieee_float64" | "float64" => 6,
+                    "7" | "int24" => 7,
+                    "8" | "int8" => 8,
+                    "9" | "int64" => 9,
+                    "10" | "uint32" => 10,
+                    "11" | "uint16" => 11,
+                    "12" | "uint64" => 12,
+                    "15" | "uint24" => 15,
+                    "16" | "uint8" => 16,
+                    _ => return None,
+                };
+                Self::from_code(code)
+            }
+        }
+    };
 }
+
+sample_formats!(
+    IbmFloat32  => (1,  4, "ibm_float32",      "float32"),
+    Int32       => (2,  4, "int32",            "int32"),
+    Int16       => (3,  2, "int16",            "int16"),
+    FixedGain   => (4,  4, "fixed_point_gain", "float64"),
+    IeeeFloat32 => (5,  4, "ieee_float32",     "float32"),
+    IeeeFloat64 => (6,  8, "ieee_float64",     "float64"),
+    Int24       => (7,  3, "int24",            "int32"),
+    Int8        => (8,  1, "int8",             "int8"),
+    Int64       => (9,  8, "int64",            "int64"),
+    Uint32      => (10, 4, "uint32",           "uint32"),
+    Uint16      => (11, 2, "uint16",           "uint16"),
+    Uint64      => (12, 8, "uint64",           "uint64"),
+    Uint24      => (15, 3, "uint24",           "uint32"),
+    Uint8       => (16, 1, "uint8",            "uint8"),
+);
 
 /// Which power of two to apply to format 4. Rev 0 and rev 2 disagree on the sign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,41 +195,17 @@ pub fn logical_word(raw: &[u8], endian: Endian) -> [u8; 4] {
     }
 }
 
-fn i24(raw: &[u8], endian: Endian) -> i32 {
-    let u = match endian {
-        Endian::Big => (u32::from(raw[0]) << 16) | (u32::from(raw[1]) << 8) | u32::from(raw[2]),
-        Endian::Little => (u32::from(raw[2]) << 16) | (u32::from(raw[1]) << 8) | u32::from(raw[0]),
-        Endian::Pair => {
-            let swapped = pair_swap(raw);
-            (u32::from(swapped[0]) << 16) | (u32::from(swapped[1]) << 8) | u32::from(swapped[2])
-        }
-    };
-    if u & 0x0080_0000 == 0 {
-        u as i32
-    } else {
-        (u | 0xff00_0000) as i32
-    }
-}
-
 fn u24(raw: &[u8], endian: Endian) -> u32 {
     match endian {
-        Endian::Big => (u32::from(raw[0]) << 16) | (u32::from(raw[1]) << 8) | u32::from(raw[2]),
         Endian::Little => (u32::from(raw[2]) << 16) | (u32::from(raw[1]) << 8) | u32::from(raw[0]),
-        Endian::Pair => {
-            let swapped = pair_swap(raw);
-            (u32::from(swapped[0]) << 16) | (u32::from(swapped[1]) << 8) | u32::from(swapped[2])
+        Endian::Big | Endian::Pair => {
+            (u32::from(raw[0]) << 16) | (u32::from(raw[1]) << 8) | u32::from(raw[2])
         }
     }
 }
 
-fn pair_swap(raw: &[u8]) -> Vec<u8> {
-    let mut out = raw.to_vec();
-    let mut i = 0;
-    while i + 1 < out.len() {
-        out.swap(i, i + 1);
-        i += 2;
-    }
-    out
+fn i24(raw: &[u8], endian: Endian) -> i32 {
+    ((u24(raw, endian) << 8) as i32) >> 8
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +222,23 @@ pub enum Samples {
     F64(Vec<f64>),
 }
 
+macro_rules! samples_map {
+    ($val:expr, $v:ident => $body:expr) => {
+        match $val {
+            Samples::I8($v) => $body,
+            Samples::U8($v) => $body,
+            Samples::I16($v) => $body,
+            Samples::U16($v) => $body,
+            Samples::I32($v) => $body,
+            Samples::U32($v) => $body,
+            Samples::I64($v) => $body,
+            Samples::U64($v) => $body,
+            Samples::F32($v) => $body,
+            Samples::F64($v) => $body,
+        }
+    };
+}
+
 pub fn decode_trace(
     samples: &[u8],
     format: SampleFormat,
@@ -272,21 +248,16 @@ pub fn decode_trace(
     ns: usize,
     out: &mut Samples,
 ) {
-    let width = format.width();
-    let bytes = &samples[..ns * width];
+    let bytes = &samples[..ns * format.width()];
     let r = dst_index..dst_index + ns;
-    let dst = match out {
-        Samples::I8(v) => SamplesMut::I8(&mut v[r]),
-        Samples::U8(v) => SamplesMut::U8(&mut v[r]),
-        Samples::I16(v) => SamplesMut::I16(&mut v[r]),
-        Samples::U16(v) => SamplesMut::U16(&mut v[r]),
-        Samples::I32(v) => SamplesMut::I32(&mut v[r]),
-        Samples::U32(v) => SamplesMut::U32(&mut v[r]),
-        Samples::I64(v) => SamplesMut::I64(&mut v[r]),
-        Samples::U64(v) => SamplesMut::U64(&mut v[r]),
-        Samples::F32(v) => SamplesMut::F32(&mut v[r]),
-        Samples::F64(v) => SamplesMut::F64(&mut v[r]),
-    };
+    macro_rules! slice_mut {
+        ($($var:ident),*) => {
+            match out {
+                $(Samples::$var(v) => SamplesMut::$var(&mut v[r]),)*
+            }
+        };
+    }
+    let dst = slice_mut!(I8, U8, I16, U16, I32, U32, I64, U64, F32, F64);
     decode_into(bytes, format, endian, gain, dst);
 }
 
@@ -315,9 +286,9 @@ pub fn decode_into(
     gain: Option<Gain>,
     out: SamplesMut<'_>,
 ) {
-    let width = format.width();
-    if endian == Endian::Pair && width % 2 == 1 {
-        let swapped = pair_swap(bytes);
+    if endian == Endian::Pair && format.width() % 2 == 1 {
+        let mut swapped = bytes.to_vec();
+        endian::pair_swap(&mut swapped);
         decode_into(&swapped, format, Endian::Big, gain, out);
         return;
     }
@@ -338,9 +309,7 @@ pub fn decode_into(
                 Endian::Pair => {
                     for (c, o) in it {
                         let mut w: [u8; $n] = c.try_into().unwrap();
-                        for p in w.chunks_exact_mut(2) {
-                            p.swap(0, 1);
-                        }
+                        endian::pair_swap(&mut w);
                         *o = $map(<$ty>::from_be_bytes(w));
                     }
                 }
@@ -383,94 +352,68 @@ pub fn decode_into(
     }
 }
 
+macro_rules! samples_as {
+    ($($name:ident => $var:ident($ty:ty)),* $(,)?) => {$(
+        pub fn $name(&self) -> Option<&[$ty]> {
+            match self {
+                Self::$var(v) => Some(v),
+                _ => None,
+            }
+        }
+    )*};
+}
+
 impl Samples {
     pub fn len(&self) -> usize {
-        match self {
-            Self::I8(v) => v.len(),
-            Self::U8(v) => v.len(),
-            Self::I16(v) => v.len(),
-            Self::U16(v) => v.len(),
-            Self::I32(v) => v.len(),
-            Self::U32(v) => v.len(),
-            Self::I64(v) => v.len(),
-            Self::U64(v) => v.len(),
-            Self::F32(v) => v.len(),
-            Self::F64(v) => v.len(),
-        }
+        samples_map!(self, v => v.len())
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn as_i8(&self) -> Option<&[i8]> {
-        match self {
-            Self::I8(v) => Some(v),
-            _ => None,
+    samples_as!(
+        as_i8 => I8(i8),
+        as_u8 => U8(u8),
+        as_i16 => I16(i16),
+        as_u16 => U16(u16),
+        as_i32 => I32(i32),
+        as_u32 => U32(u32),
+        as_i64 => I64(i64),
+        as_u64 => U64(u64),
+        as_f32 => F32(f32),
+        as_f64 => F64(f64),
+    );
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        macro_rules! ext {
+            ($($var:ident),*) => {
+                match (self, other) {
+                    $((Self::$var(a), Self::$var(b)) => a.extend(b),)*
+                    _ => unreachable!("mixed sample buffers"),
+                }
+            };
         }
+        ext!(I8, U8, I16, U16, I32, U32, I64, U64, F32, F64);
     }
 
-    pub fn as_u8(&self) -> Option<&[u8]> {
-        match self {
-            Self::U8(v) => Some(v),
-            _ => None,
-        }
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        samples_map!(self, v => v.reserve_exact(additional));
     }
 
-    pub fn as_i16(&self) -> Option<&[i16]> {
-        match self {
-            Self::I16(v) => Some(v),
-            _ => None,
+    pub(crate) fn elem_width(&self) -> usize {
+        fn width_of<T>(_: &[T]) -> usize {
+            std::mem::size_of::<T>()
         }
+        samples_map!(self, v => width_of(v))
     }
 
-    pub fn as_u16(&self) -> Option<&[u16]> {
-        match self {
-            Self::U16(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_i32(&self) -> Option<&[i32]> {
-        match self {
-            Self::I32(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_u32(&self) -> Option<&[u32]> {
-        match self {
-            Self::U32(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_i64(&self) -> Option<&[i64]> {
-        match self {
-            Self::I64(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_u64(&self) -> Option<&[u64]> {
-        match self {
-            Self::U64(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_f32(&self) -> Option<&[f32]> {
-        match self {
-            Self::F32(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    pub fn as_f64(&self) -> Option<&[f64]> {
-        match self {
-            Self::F64(v) => Some(v),
-            _ => None,
-        }
+    /// Call `f` with every decoded sample widened to f64.
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn for_each_f64(&self, mut f: impl FnMut(usize, f64)) {
+        samples_map!(self, v => for (i, x) in v.iter().enumerate() {
+            f(i, *x as f64);
+        });
     }
 }
 

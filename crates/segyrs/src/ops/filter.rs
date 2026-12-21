@@ -2,8 +2,8 @@ use rayon::prelude::*;
 
 use crate::error::Result;
 use crate::file::{File, ReadAt};
-use crate::header::{HeaderColumns, HeaderDtype, HeaderField, HeaderSpec};
-use crate::ops::{invalid, Col};
+use crate::header::{HeaderColumns, HeaderDtype, HeaderField, HeaderSpec, STANDARD_FIELDS};
+use crate::ops::invalid;
 
 /// A test on one named trace-header column (X-29).
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +48,7 @@ pub fn filter_columns(cols: &HeaderColumns, preds: &[Predicate]) -> Result<Vec<u
     let n = cols.len();
     let mut keep = vec![true; n];
     for pred in preds {
-        let col = Col::find(cols, pred.field())?;
+        let col = cols.column(pred.field())?;
         if col.len() != n {
             return Err(invalid(format!("column {} is not {n} long", pred.field())));
         }
@@ -100,25 +100,23 @@ pub(crate) fn spec_for<'a, R: ReadAt>(
     file: &File<R>,
     names: impl Iterator<Item = &'a str>,
 ) -> Result<HeaderSpec> {
-    let standard = HeaderSpec::standard();
     let geometry = file.geometry();
     let mut fields: Vec<HeaderField> = Vec::new();
     for name in names {
         if fields.iter().any(|f| f.name.as_deref() == Some(name)) {
             continue;
         }
-        let field = match name {
-            "inline" => HeaderField::new(geometry.inline_byte, HeaderDtype::I32, name),
-            "crossline" => HeaderField::new(geometry.crossline_byte, HeaderDtype::I32, name),
-            "offset" => HeaderField::new(geometry.offset_byte, HeaderDtype::I32, name),
-            _ => standard
-                .fields
+        let (byte, dtype) = match name {
+            "inline" => (geometry.inline_byte, HeaderDtype::I32),
+            "crossline" => (geometry.crossline_byte, HeaderDtype::I32),
+            "offset" => (geometry.offset_byte, HeaderDtype::I32),
+            _ => STANDARD_FIELDS
                 .iter()
-                .find(|f| f.name.as_deref() == Some(name))
-                .cloned()
+                .find(|&&(_, _, n)| n == name)
+                .map(|&(b, d, _)| (b, d))
                 .ok_or_else(|| invalid(format!("no standard header field named {name}")))?,
         };
-        fields.push(field);
+        fields.push(HeaderField::new(byte, dtype, name));
     }
     Ok(HeaderSpec { fields })
 }

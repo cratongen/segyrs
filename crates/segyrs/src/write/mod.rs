@@ -23,5 +23,6 @@ pub use encode::{
     encode_fixed_gain, f32_to_ibm, f64_to_ibm, put_field, HeaderValues, SampleData, Scalars,
     IBM_MAX,
 };
+pub(crate) use encode::{f64_to_ibm_round, put_int};
 pub use sink::FileSink;
 pub use validate::validate;

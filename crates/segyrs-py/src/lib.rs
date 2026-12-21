@@ -4,8 +4,6 @@
 //! other Python threads keep going while rayon uses the cores. Arrays are built
 //! from the `Vec` the decoder filled: numpy takes ownership, nothing is copied.
 
-mod view;
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -20,124 +18,100 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyCapsule, PyDict, PyTuple, PyType};
 
-mod interop;
-mod ops;
-mod write;
-
 use segyrs::{
-    ColumnValues, Error, Gain, HeaderDtype, HeaderField, HeaderSpec, SampleFormat, Samples,
-    ScanOptions,
+    ColumnValues, Error, Gain, HeaderDtype, HeaderField, HeaderSpec, Samples, ScanOptions,
 };
 
-create_exception!(
-    segyrs._segyrs,
-    SegyrsError,
-    PyException,
-    "Base class of every segyrs error."
-);
-create_exception!(
-    segyrs._segyrs,
-    GeometryError,
-    SegyrsError,
-    "Absurd grid span, or a grid selection where no grid was inferred."
-);
-create_exception!(
-    segyrs._segyrs,
-    GeometryAssumptionError,
-    GeometryError,
-    "A trace header contradicts the regular grid assumed at open. Reopen with scan=\"full\"."
-);
-create_exception!(
-    segyrs._segyrs,
-    DuplicateKey,
-    SegyrsError,
-    "Two traces share one (inline, crossline) slot."
-);
-create_exception!(
-    segyrs._segyrs,
-    EndianMismatch,
-    SegyrsError,
-    "The byte-order signature and the decoded sizes disagree."
-);
-create_exception!(
-    segyrs._segyrs,
-    SampleCountMismatch,
-    SegyrsError,
-    "File size is not the headers plus n_traces * stride."
-);
-create_exception!(
-    segyrs._segyrs,
-    NonUniformTraceLength,
-    SegyrsError,
-    "A per-trace sample count disagrees with the binary header."
-);
-create_exception!(
-    segyrs._segyrs,
-    TraceLengthError,
-    SegyrsError,
-    "One trace's length disagrees with the stride."
-);
-create_exception!(
-    segyrs._segyrs,
-    FormatChangeError,
-    SegyrsError,
-    "In-place format change, or a concat of unlike files."
-);
-create_exception!(
-    segyrs._segyrs,
-    Format4NeedsGain,
-    SegyrsError,
-    "Format 4 opened without a gain convention."
-);
-create_exception!(
-    segyrs._segyrs,
-    UnknownFormat,
-    SegyrsError,
-    "The binary-header format code is not a known sample format."
-);
-create_exception!(
-    segyrs._segyrs,
-    TruncatedError,
-    SegyrsError,
-    "The file is shorter than its headers say."
-);
-create_exception!(
-    segyrs._segyrs,
-    UnsortedCoordinate,
-    SegyrsError,
-    "A drawn axis is not monotonic (raised by the viewer)."
-);
+macro_rules! add_fns {
+    ($m:expr, $($f:ident),* $(,)?) => {
+        $($m.add_function(pyo3::wrap_pyfunction!($f, $m)?)?;)*
+    };
+}
 
-create_exception!(
-    segyrs._segyrs,
-    HeaderValueError,
-    SegyrsError,
-    "A header value does not fit its field."
-);
-create_exception!(
-    segyrs._segyrs,
-    SampleValueError,
-    SegyrsError,
-    "A sample cannot be stored in the target format without changing its value."
-);
-create_exception!(
-    segyrs._segyrs,
-    SpecError,
-    SegyrsError,
-    "The description of a file to write is inconsistent. Nothing was written."
-);
-create_exception!(
-    segyrs._segyrs,
-    ValidationError,
-    SegyrsError,
-    "The validator found structural problems. `problems` lists them."
-);
+macro_rules! py_dict {
+    ($py:expr, $($k:expr => $v:expr),* $(,)?) => {{
+        let d = pyo3::types::PyDict::new($py);
+        $(d.set_item($k, $v)?;)*
+        d
+    }};
+}
 
-create_exception!(
-    segyrs._segyrs,
-    NotSegyError,
-    SegyrsError,
-    "The bytes are not a SEG-Y file. The message says what they look like."
+mod interop;
+mod ops;
+mod view;
+mod write;
+
+macro_rules! py_exceptions {
+    (
+        plain { $($pname:ident : $pbase:ident => $pdoc:literal),* $(,)? }
+        mapped { $($name:ident : $base:ident => $pat:pat => $doc:literal),* $(,)? }
+    ) => {
+        $(create_exception!(segyrs._segyrs, $pname, $pbase, $pdoc);)*
+        $(create_exception!(segyrs._segyrs, $name, $base, $doc);)*
+
+        fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
+            let py = m.py();
+            $(m.add(stringify!($pname), py.get_type::<$pname>())?;)*
+            $(m.add(stringify!($name), py.get_type::<$name>())?;)*
+            let os = os_errors(py)?;
+            for (name, ty) in [
+                ("SegyrsIOError", &os.io),
+                ("PathNotFoundError", &os.not_found),
+                ("PathPermissionError", &os.permission),
+                ("PathIsDirectoryError", &os.directory),
+                ("SegyrsValueError", &os.value),
+                ("BudgetError", &os.budget),
+            ] {
+                m.add(name, ty.bind(py))?;
+            }
+            Ok(())
+        }
+
+        fn to_py(err: Error) -> PyErr {
+            let msg = err.to_string();
+            match err {
+                $($pat => $name::new_err(msg),)*
+                Error::Path { ref path, ref source, .. } => os_error(source, msg, Some(path)),
+                Error::Io(ref source) if source.raw_os_error().is_none() => match source.kind() {
+                    std::io::ErrorKind::InvalidInput => plain_error(|t| &t.value, source.to_string()),
+                    std::io::ErrorKind::OutOfMemory => plain_error(|t| &t.budget, source.to_string()),
+                    _ => os_error(source, msg, None),
+                },
+                Error::Io(ref source) => os_error(source, msg, None),
+                Error::Invalid { problems } => Python::attach(|py| {
+                    let e = ValidationError::new_err(msg);
+                    let _ = e.value(py).setattr("problems", problems);
+                    e
+                }),
+                _ => SegyrsError::new_err(msg),
+            }
+        }
+    };
+}
+
+py_exceptions!(
+    plain {
+        SegyrsError: PyException => "Base class of every segyrs error.",
+        UnsortedCoordinate: SegyrsError => "A drawn axis is not monotonic (raised by the viewer).",
+        ValidationError: SegyrsError => "The validator found structural problems. `problems` lists them.",
+    }
+    mapped {
+        GeometryError: SegyrsError => Error::Geometry { .. } => "Absurd grid span, or a grid selection where no grid was inferred.",
+        GeometryAssumptionError: GeometryError => Error::GeometryAssumption { .. } => "A trace header contradicts the regular grid assumed at open. Reopen with scan=\"full\".",
+        DuplicateKey: SegyrsError => Error::DuplicateKey { .. } => "Two traces share one (inline, crossline) slot.",
+        EndianMismatch: SegyrsError => Error::EndianMismatch { .. } => "The byte-order signature and the decoded sizes disagree.",
+        SampleCountMismatch: SegyrsError => Error::SampleCountMismatch { .. } => "File size is not the headers plus n_traces * stride.",
+        NonUniformTraceLength: SegyrsError => Error::NonUniformTraceLength { .. } => "A per-trace sample count disagrees with the binary header.",
+        TraceLengthError: SegyrsError => Error::TraceLength { .. } => "One trace's length disagrees with the stride.",
+        FormatChangeError: SegyrsError => Error::FormatChange => "In-place format change, or a concat of unlike files.",
+        Format4NeedsGain: SegyrsError => Error::Format4NeedsGain => "Format 4 opened without a gain convention.",
+        UnknownFormat: SegyrsError => Error::UnknownFormat(_) => "The binary-header format code is not a known sample format.",
+        TruncatedError: SegyrsError => Error::Truncated { .. } => "The file is shorter than its headers say.",
+        NotSegyError: SegyrsError => Error::NotSegy(_) => "The bytes are not a SEG-Y file. The message says what they look like.",
+        HeaderValueError: SegyrsError => Error::HeaderValue { .. } => "A header value does not fit its field.",
+        SampleValueError: SegyrsError => Error::SampleValue { .. } => "A sample cannot be stored in the target format without changing its value.",
+        SpecError: SegyrsError => Error::Spec(_) => "The description of a file to write is inconsistent. Nothing was written.",
+    }
 );
 
 /// File-system errors are both a `SegyrsError` and the built-in `OSError`
@@ -157,20 +131,22 @@ fn os_errors(py: Python<'_>) -> PyResult<&OsErrors> {
     OS_ERRORS.get_or_try_init(py, || {
         let new_type = py.import("builtins")?.getattr("type")?;
         let make = |name: &str, bases: Bound<'_, PyTuple>, doc: &str| -> PyResult<Py<PyType>> {
-            let ns = PyDict::new(py);
-            ns.set_item("__module__", "segyrs")?;
-            ns.set_item("__doc__", doc)?;
+            let ns = py_dict!(py, "__module__" => "segyrs", "__doc__" => doc);
             Ok(new_type
                 .call1((name, bases, ns))?
                 .cast_into::<PyType>()?
                 .unbind())
         };
-        let io = make(
+        let pair = |name: &str, other: Bound<'_, PyType>, doc: &str| {
+            make(
+                name,
+                PyTuple::new(py, [py.get_type::<SegyrsError>(), other])?,
+                doc,
+            )
+        };
+        let io = pair(
             "SegyrsIOError",
-            PyTuple::new(
-                py,
-                [py.get_type::<SegyrsError>(), py.get_type::<PyOSError>()],
-            )?,
+            py.get_type::<PyOSError>(),
             "The file system refused a read or write. Also an OSError.",
         )?;
         let sub = |name: &str, os: Bound<'_, PyType>, doc: &str| {
@@ -192,20 +168,14 @@ fn os_errors(py: Python<'_>) -> PyResult<&OsErrors> {
                 py.get_type::<PyIsADirectoryError>(),
                 "The path is a directory, not a file. Also an IsADirectoryError.",
             )?,
-            value: make(
+            value: pair(
                 "SegyrsValueError",
-                PyTuple::new(
-                    py,
-                    [py.get_type::<SegyrsError>(), py.get_type::<PyValueError>()],
-                )?,
+                py.get_type::<PyValueError>(),
                 "An argument segyrs cannot use. Also a ValueError.",
             )?,
-            budget: make(
+            budget: pair(
                 "BudgetError",
-                PyTuple::new(
-                    py,
-                    [py.get_type::<SegyrsError>(), py.get_type::<PyMemoryError>()],
-                )?,
+                py.get_type::<PyMemoryError>(),
                 "The work needs more RAM than its budget allows. Raised before \
                  allocating. Also a MemoryError.",
             )?,
@@ -246,123 +216,60 @@ fn plain_error(pick: impl Fn(&OsErrors) -> &Py<PyType>, msg: String) -> PyErr {
     })
 }
 
-fn to_py(err: Error) -> PyErr {
-    let msg = err.to_string();
-    match err {
-        Error::Geometry { .. } => GeometryError::new_err(msg),
-        Error::GeometryAssumption { .. } => GeometryAssumptionError::new_err(msg),
-        Error::DuplicateKey { .. } => DuplicateKey::new_err(msg),
-        Error::EndianMismatch { .. } => EndianMismatch::new_err(msg),
-        Error::SampleCountMismatch { .. } => SampleCountMismatch::new_err(msg),
-        Error::NonUniformTraceLength { .. } => NonUniformTraceLength::new_err(msg),
-        Error::TraceLength { .. } => TraceLengthError::new_err(msg),
-        Error::FormatChange => FormatChangeError::new_err(msg),
-        Error::Format4NeedsGain => Format4NeedsGain::new_err(msg),
-        Error::UnknownFormat(_) => UnknownFormat::new_err(msg),
-        Error::Truncated { .. } => TruncatedError::new_err(msg),
-        Error::NotSegy(_) => NotSegyError::new_err(msg),
-        Error::Path {
-            ref path,
-            ref source,
-            ..
-        } => os_error(source, msg, Some(path)),
-        Error::Io(ref source) if source.raw_os_error().is_none() => match source.kind() {
-            std::io::ErrorKind::InvalidInput => plain_error(|t| &t.value, source.to_string()),
-            std::io::ErrorKind::OutOfMemory => plain_error(|t| &t.budget, source.to_string()),
-            _ => os_error(source, msg, None),
-        },
-        Error::Io(ref source) => os_error(source, msg, None),
-        Error::HeaderValue { .. } => HeaderValueError::new_err(msg),
-        Error::SampleValue { .. } => SampleValueError::new_err(msg),
-        Error::Spec(_) => SpecError::new_err(msg),
-        Error::Invalid { problems } => Python::attach(|py| {
-            let e = ValidationError::new_err(msg);
-            let _ = e.value(py).setattr("problems", problems);
-            e
-        }),
-        _ => SegyrsError::new_err(msg),
-    }
-}
-
 fn samples_2d(py: Python<'_>, samples: Samples, rows: usize, cols: usize) -> PyResult<Py<PyAny>> {
     macro_rules! arr {
-        ($v:expr) => {
-            Array2::from_shape_vec((rows, cols), $v)
-                .map_err(|e| SegyrsError::new_err(e.to_string()))?
-                .into_pyarray(py)
-                .into_any()
-                .unbind()
+        ($($var:ident),*) => {
+            match samples {
+                $(Samples::$var(v) => Array2::from_shape_vec((rows, cols), v)
+                    .map_err(|e| SegyrsError::new_err(e.to_string()))?
+                    .into_pyarray(py)
+                    .into_any()
+                    .unbind(),)*
+            }
         };
     }
-    Ok(match samples {
-        Samples::I8(v) => arr!(v),
-        Samples::U8(v) => arr!(v),
-        Samples::I16(v) => arr!(v),
-        Samples::U16(v) => arr!(v),
-        Samples::I32(v) => arr!(v),
-        Samples::U32(v) => arr!(v),
-        Samples::I64(v) => arr!(v),
-        Samples::U64(v) => arr!(v),
-        Samples::F32(v) => arr!(v),
-        Samples::F64(v) => arr!(v),
-    })
+    Ok(arr!(I8, U8, I16, U16, I32, U32, I64, U64, F32, F64))
 }
 
 fn column(py: Python<'_>, values: ColumnValues) -> Py<PyAny> {
-    match values {
-        ColumnValues::I8(v) => v.into_pyarray(py).into_any().unbind(),
-        ColumnValues::I16(v) => v.into_pyarray(py).into_any().unbind(),
-        ColumnValues::I32(v) => v.into_pyarray(py).into_any().unbind(),
-        ColumnValues::I64(v) => v.into_pyarray(py).into_any().unbind(),
-        ColumnValues::U16(v) => v.into_pyarray(py).into_any().unbind(),
-        ColumnValues::U32(v) => v.into_pyarray(py).into_any().unbind(),
-        ColumnValues::F64(v) => v.into_pyarray(py).into_any().unbind(),
+    macro_rules! col {
+        ($($var:ident),*) => {
+            match values {
+                $(ColumnValues::$var(v) => v.into_pyarray(py).into_any().unbind(),)*
+            }
+        };
     }
+    col!(I8, I16, I32, I64, U16, U32, F64)
 }
 
-fn header_dtype(name: &str) -> PyResult<HeaderDtype> {
-    Ok(match name {
-        "int8" | "i1" => HeaderDtype::I8,
-        "int16" | "i2" => HeaderDtype::I16,
-        "int32" | "i4" => HeaderDtype::I32,
-        "int64" | "i8" => HeaderDtype::I64,
-        "uint16" | "u2" => HeaderDtype::U16,
-        "uint32" | "u4" => HeaderDtype::U32,
-        "float64" | "f8" => HeaderDtype::F64,
-        _ => {
-            return Err(PyValueError::new_err(format!(
-                "header dtype {name:?} is not one of int8, int16, int32, int64, uint16, uint32, float64"
-            )))
+macro_rules! header_dtypes {
+    ($($var:ident => ($name:literal, $short:literal)),* $(,)?) => {
+        fn header_dtype(name: &str) -> PyResult<HeaderDtype> {
+            match name {
+                $($name | $short => Ok(HeaderDtype::$var),)*
+                _ => Err(PyValueError::new_err(format!(
+                    "header dtype {name:?} is not one of int8, int16, int32, int64, uint16, uint32, float64"
+                ))),
+            }
         }
-    })
+
+        fn dtype_name(dtype: HeaderDtype) -> &'static str {
+            match dtype {
+                $(HeaderDtype::$var => $name,)*
+            }
+        }
+    };
 }
 
-fn dtype_name(dtype: HeaderDtype) -> &'static str {
-    match dtype {
-        HeaderDtype::I8 => "int8",
-        HeaderDtype::I16 => "int16",
-        HeaderDtype::I32 => "int32",
-        HeaderDtype::I64 => "int64",
-        HeaderDtype::U16 => "uint16",
-        HeaderDtype::U32 => "uint32",
-        HeaderDtype::F64 => "float64",
-    }
-}
-
-fn numpy_dtype(format: SampleFormat) -> &'static str {
-    match format {
-        SampleFormat::IbmFloat32 | SampleFormat::IeeeFloat32 => "float32",
-        SampleFormat::IeeeFloat64 | SampleFormat::FixedGain => "float64",
-        SampleFormat::Int32 | SampleFormat::Int24 => "int32",
-        SampleFormat::Uint32 | SampleFormat::Uint24 => "uint32",
-        SampleFormat::Int16 => "int16",
-        SampleFormat::Uint16 => "uint16",
-        SampleFormat::Int64 => "int64",
-        SampleFormat::Uint64 => "uint64",
-        SampleFormat::Int8 => "int8",
-        SampleFormat::Uint8 => "uint8",
-    }
-}
+header_dtypes!(
+    I8  => ("int8",    "i1"),
+    I16 => ("int16",   "i2"),
+    I32 => ("int32",   "i4"),
+    I64 => ("int64",   "i8"),
+    U16 => ("uint16",  "u2"),
+    U32 => ("uint32",  "u4"),
+    F64 => ("float64", "f8"),
+);
 
 /// An open SEG-Y file. The Python `Volume` is the public surface; this is its engine.
 #[pyclass(frozen, module = "segyrs._segyrs")]
@@ -438,7 +345,7 @@ impl File {
 
     #[getter]
     fn dtype(&self) -> &'static str {
-        numpy_dtype(self.inner.format())
+        self.inner.format().numpy_dtype()
     }
 
     #[getter]
@@ -514,22 +421,23 @@ impl File {
 
     fn geometry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let g = self.inner.geometry();
-        let d = PyDict::new(py);
-        d.set_item("kind", g.kind.as_str())?;
-        d.set_item("inline_byte", g.inline_byte)?;
-        d.set_item("crossline_byte", g.crossline_byte)?;
-        d.set_item("offset_byte", g.offset_byte)?;
-        d.set_item("inlines", g.inlines.clone().into_pyarray(py))?;
-        d.set_item("crosslines", g.crosslines.clone().into_pyarray(py))?;
-        d.set_item("offsets", g.offsets.clone().into_pyarray(py))?;
         let axes: Vec<&str> = g.axes.iter().map(|a| a.as_str()).collect();
-        d.set_item("axes", axes)?;
         let flat: Vec<i32> = g.missing_pairs.iter().flat_map(|&(i, x)| [i, x]).collect();
         let pairs = Array2::from_shape_vec((g.missing_pairs.len(), 2), flat)
             .map_err(|e| SegyrsError::new_err(e.to_string()))?;
-        d.set_item("missing_pairs", pairs.into_pyarray(py))?;
-        d.set_item("source", self.inner.geometry_source().as_str())?;
-        Ok(d)
+        Ok(py_dict!(
+            py,
+            "kind" => g.kind.as_str(),
+            "inline_byte" => g.inline_byte,
+            "crossline_byte" => g.crossline_byte,
+            "offset_byte" => g.offset_byte,
+            "inlines" => g.inlines.clone().into_pyarray(py),
+            "crosslines" => g.crosslines.clone().into_pyarray(py),
+            "offsets" => g.offsets.clone().into_pyarray(py),
+            "axes" => axes,
+            "missing_pairs" => pairs.into_pyarray(py),
+            "source" => self.inner.geometry_source().as_str(),
+        ))
     }
 
     /// The header words open scanned, as numpy arrays. After an assumed-grid
@@ -538,13 +446,12 @@ impl File {
         let f = &self.inner;
         py.detach(|| f.verify_geometry()).map_err(to_py)?;
         let d = PyDict::new(py);
-        d.set_item("inline", f.inline().to_vec().into_pyarray(py))?;
-        d.set_item("crossline", f.crossline().to_vec().into_pyarray(py))?;
-        d.set_item("offset", f.offset().to_vec().into_pyarray(py))?;
-        d.set_item("scalco", f.scalco().to_vec().into_pyarray(py))?;
-        d.set_item("cdp_x", f.cdp_x().to_vec().into_pyarray(py))?;
-        d.set_item("cdp_y", f.cdp_y().to_vec().into_pyarray(py))?;
-        d.set_item("trace_id", f.trace_id().to_vec().into_pyarray(py))?;
+        macro_rules! put {
+            ($($k:ident),*) => {
+                $(d.set_item(stringify!($k), f.$k().to_vec().into_pyarray(py))?;)*
+            };
+        }
+        put!(inline, crossline, offset, scalco, cdp_x, cdp_y, trace_id);
         Ok(d)
     }
 
@@ -587,17 +494,7 @@ impl File {
         start: usize,
         stop: usize,
     ) -> PyResult<Py<PyAny>> {
-        let idx = traces.as_slice()?;
-        let n = self.inner.layout().n_traces;
-        let mut list = Vec::with_capacity(idx.len());
-        for &t in idx {
-            if t < 0 || t as u64 >= n {
-                return Err(pyo3::exceptions::PyIndexError::new_err(format!(
-                    "trace {t} is outside 0..{n}"
-                )));
-            }
-            list.push(t as u64);
-        }
+        let list = write::trace_list(&traces, self.inner.layout().n_traces)?;
         let rows = list.len();
         let samples = py
             .detach(|| self.inner.read_window(&list, start, stop))
@@ -620,41 +517,10 @@ impl File {
 
 #[pymodule]
 fn _segyrs(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    let py = m.py();
     m.add_class::<File>()?;
+    register_exceptions(m)?;
     view::register(m)?;
     interop::register(m)?;
-    m.add("SegyrsError", py.get_type::<SegyrsError>())?;
-    m.add("GeometryError", py.get_type::<GeometryError>())?;
-    m.add(
-        "GeometryAssumptionError",
-        py.get_type::<GeometryAssumptionError>(),
-    )?;
-    m.add("DuplicateKey", py.get_type::<DuplicateKey>())?;
-    m.add("EndianMismatch", py.get_type::<EndianMismatch>())?;
-    m.add("SampleCountMismatch", py.get_type::<SampleCountMismatch>())?;
-    m.add(
-        "NonUniformTraceLength",
-        py.get_type::<NonUniformTraceLength>(),
-    )?;
-    m.add("TraceLengthError", py.get_type::<TraceLengthError>())?;
-    m.add("FormatChangeError", py.get_type::<FormatChangeError>())?;
-    m.add("Format4NeedsGain", py.get_type::<Format4NeedsGain>())?;
-    m.add("UnknownFormat", py.get_type::<UnknownFormat>())?;
-    m.add("TruncatedError", py.get_type::<TruncatedError>())?;
-    m.add("NotSegyError", py.get_type::<NotSegyError>())?;
-    let os = os_errors(py)?;
-    m.add("SegyrsIOError", os.io.bind(py))?;
-    m.add("PathNotFoundError", os.not_found.bind(py))?;
-    m.add("PathPermissionError", os.permission.bind(py))?;
-    m.add("PathIsDirectoryError", os.directory.bind(py))?;
-    m.add("SegyrsValueError", os.value.bind(py))?;
-    m.add("BudgetError", os.budget.bind(py))?;
-    m.add("UnsortedCoordinate", py.get_type::<UnsortedCoordinate>())?;
-    m.add("HeaderValueError", py.get_type::<HeaderValueError>())?;
-    m.add("SampleValueError", py.get_type::<SampleValueError>())?;
-    m.add("SpecError", py.get_type::<SpecError>())?;
-    m.add("ValidationError", py.get_type::<ValidationError>())?;
     write::register(m)?;
     ops::register(m)?;
     Ok(())

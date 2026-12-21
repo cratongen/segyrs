@@ -5,8 +5,8 @@ use crate::error::{Error, Result};
 use crate::file::{File, ReadAt};
 use crate::geometry::apply_scalar;
 use crate::ops::{
-    check_traces, encode_value, extend_samples, header_len, odd_pairwise, par_decode, put_i16,
-    put_i32, read_window, stream, trace_offset, Budget, OutputSpec, Round, TraceSink,
+    check_traces, encode_value, odd_pairwise, par_decode, read_window, stream, Budget, OutputSpec,
+    Round, TraceSink,
 };
 use crate::sample::{self, Samples};
 
@@ -179,30 +179,6 @@ impl Plan {
     }
 }
 
-fn decoded_width(samples: &Samples) -> usize {
-    match samples {
-        Samples::I8(_) | Samples::U8(_) => 1,
-        Samples::I16(_) | Samples::U16(_) => 2,
-        Samples::I32(_) | Samples::U32(_) | Samples::F32(_) => 4,
-        Samples::I64(_) | Samples::U64(_) | Samples::F64(_) => 8,
-    }
-}
-
-fn reserve(samples: &mut Samples, n: usize) {
-    match samples {
-        Samples::I8(v) => v.reserve_exact(n),
-        Samples::U8(v) => v.reserve_exact(n),
-        Samples::I16(v) => v.reserve_exact(n),
-        Samples::U16(v) => v.reserve_exact(n),
-        Samples::I32(v) => v.reserve_exact(n),
-        Samples::U32(v) => v.reserve_exact(n),
-        Samples::I64(v) => v.reserve_exact(n),
-        Samples::U64(v) => v.reserve_exact(n),
-        Samples::F32(v) => v.reserve_exact(n),
-        Samples::F64(v) => v.reserve_exact(n),
-    }
-}
-
 /// Build the dense cube of `traces` in RAM, with `fill` where no trace exists
 /// (X-15, X-17).
 ///
@@ -220,7 +196,7 @@ pub fn to_regular<R: ReadAt>(
     let format = file.format();
     let w = format.width();
     let mut samples = sample::empty_samples(format, 0);
-    let dw = decoded_width(&samples);
+    let dw = samples.elem_width();
     let per_cell = (ns * dw + 1) as u128;
     let _ra = file.readahead_for(traces.len());
     let (plan, left) = plan(file, traces, per_cell, budget)?;
@@ -232,7 +208,7 @@ pub fn to_regular<R: ReadAt>(
     let fill_bytes = encode_value(fill, format, order, Round::Nearest)?;
     let cells = plan.axes.cells();
     let per_chunk = (left / ((ns * (w + dw)).max(1) as u64)).max(1) as usize;
-    reserve(&mut samples, cells * ns);
+    samples.reserve_exact(cells * ns);
     let mut mask = vec![false; cells];
     let row = ns * w;
     let mut raw = vec![0u8; per_chunk.min(cells) * row];
@@ -258,7 +234,7 @@ pub fn to_regular<R: ReadAt>(
                 }
                 Ok(())
             })?;
-        extend_samples(&mut samples, par_decode(buf, format, order, file.gain()));
+        samples.extend(par_decode(buf, format, order, file.gain()));
     }
     Ok(Regular {
         shape: plan.axes.shape(ns),
@@ -304,10 +280,11 @@ pub fn to_regular_stream<R: ReadAt, S: TraceSink + Send>(
     let hl = spec.trace_header_len;
     let synth = Synth::new(file, &plan)?;
     let (n_xl, n_off) = (plan.axes.crosslines.len(), plan.axes.offsets.len());
+    let layout = file.layout();
     sink.begin(&spec)?;
     stream(cells, stride, hl, Budget::bytes(left), sink, |c, out| {
         if let Some(t) = plan.trace_at(c as u64) {
-            return file.reader().read_at(trace_offset(file, t), out);
+            return file.reader().read_at(layout.trace_offset(t), out);
         }
         let il = plan.axes.inlines[c / (n_xl * n_off)];
         let xl = plan.axes.crosslines[(c / n_off) % n_xl];
@@ -338,20 +315,21 @@ struct Synth {
 impl Synth {
     fn new<R: ReadAt>(file: &File<R>, plan: &Plan) -> Result<Self> {
         let endian = file.endian();
-        let hl = header_len(file);
+        let layout = file.layout();
+        let hl = layout.header_len();
         let mut template = vec![0u8; hl];
         let mut scalco = 1i16;
         if let Some(&(_, first)) = plan.placed.first() {
             let mut head = vec![0u8; hl];
             file.reader()
-                .read_at(trace_offset(file, first), &mut head)?;
+                .read_at(layout.trace_offset(first), &mut head)?;
             // delay, time scalar, coordinate units, scalco, ns, interval
             for (off, len) in [(108, 2), (214, 2), (88, 2), (70, 2), (114, 2), (116, 2)] {
                 template[off..off + len].copy_from_slice(&head[off..off + len]);
             }
             scalco = endian::i16_at(&head, 70, endian);
         }
-        put_i16(&mut template, 28, 2, endian);
+        endian::put_i16(&mut template, 28, 2, endian);
         let g = file.geometry();
         let traces: Vec<usize> = plan.placed.iter().map(|p| p.1 as usize).collect();
         let (il, xl, sc) = (file.inline(), file.crossline(), file.scalco());
@@ -380,16 +358,16 @@ impl Synth {
 
     fn header(&self, il: i32, xl: i32, off: i32, out: &mut [u8]) {
         out.copy_from_slice(&self.template);
-        put_i32(out, self.bytes.0, il, self.endian);
-        put_i32(out, self.bytes.1, xl, self.endian);
-        put_i32(out, self.bytes.2, off, self.endian);
+        endian::put_i32(out, self.bytes.0, il, self.endian);
+        endian::put_i32(out, self.bytes.1, xl, self.endian);
+        endian::put_i32(out, self.bytes.2, off, self.endian);
         let unit = apply_scalar(1, self.scalco);
         let at = |p: &[f64; 3]| {
             let v = p[0] + p[1] * f64::from(il) + p[2] * f64::from(xl);
             (v / unit).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
         };
-        put_i32(out, 180, at(&self.x), self.endian);
-        put_i32(out, 184, at(&self.y), self.endian);
+        endian::put_i32(out, 180, at(&self.x), self.endian);
+        endian::put_i32(out, 184, at(&self.y), self.endian);
     }
 }
 

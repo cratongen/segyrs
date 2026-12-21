@@ -11,7 +11,7 @@ use crate::file::{File, ReadAt};
 use crate::header::HeaderColumns;
 use crate::ops::budget::over_budget;
 use crate::ops::filter::spec_for;
-use crate::ops::{invalid, stream, trace_offset, Budget, Col, OutputSpec, TraceSink};
+use crate::ops::{invalid, stream, stream_chunks, Budget, OutputSpec, TraceSink};
 
 /// One sort key: a header field name and its direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ pub fn sort_order<R: ReadAt>(file: &File<R>, keys: &[SortKey]) -> Result<Vec<u64
     let cols: HeaderColumns = file.par_header_columns(&spec)?;
     let mut table = vec![0u64; n * k];
     for (j, key) in keys.iter().enumerate() {
-        let col = Col::find(&cols, &key.field)?;
+        let col = cols.column(&key.field)?;
         let flip = if key.descending { u64::MAX } else { 0 };
         table
             .par_chunks_mut(k)
@@ -178,13 +178,14 @@ pub fn resort<R: ReadAt, S: TraceSink + Send>(
             report.spilled_bytes = spilled;
         }
         SortStrategy::InMemory => {
+            let layout = file.layout();
             let mut all = vec![0u8; data_bytes as usize];
             let per = n.div_ceil(rayon::current_num_threads()).max(1);
             all.par_chunks_mut(per * stride)
                 .enumerate()
                 .try_for_each(|(c, buf)| {
                     file.reader()
-                        .read_at(trace_offset(file, (c * per) as u64), buf)
+                        .read_at(layout.trace_offset((c * per) as u64), buf)
                 })?;
             let budget = Budget::bytes(data_budget - data_bytes as u64);
             stream(n, stride, hl, budget, sink, |j, out| {
@@ -194,9 +195,10 @@ pub fn resort<R: ReadAt, S: TraceSink + Send>(
             })?;
         }
         _ => {
+            let layout = file.layout();
             let budget = Budget::bytes(data_budget);
             stream(n, stride, hl, budget, sink, |j, out| {
-                file.reader().read_at(trace_offset(file, order[j]), out)
+                file.reader().read_at(layout.trace_offset(order[j]), out)
             })?;
         }
     }
@@ -303,6 +305,7 @@ fn external<R: ReadAt, S: TraceSink + Send>(
     let tmp = RunFile::create(dir)?;
     tmp.file.set_len(n as u64 * stride as u64)?;
     let mut blocks: Vec<(usize, &mut [u64])> = rank.chunks_mut(block).enumerate().collect();
+    let layout = file.layout();
     for wave in blocks.chunks_mut(tasks as usize) {
         wave.par_iter_mut()
             .try_for_each(|(r, ranks)| -> Result<()> {
@@ -310,7 +313,7 @@ fn external<R: ReadAt, S: TraceSink + Send>(
                 let len = ranks.len();
                 let mut input = vec![0u8; len * stride];
                 file.reader()
-                    .read_at(trace_offset(file, a as u64), &mut input)?;
+                    .read_at(layout.trace_offset(a as u64), &mut input)?;
                 let mut local: Vec<(u64, u32)> = ranks
                     .iter()
                     .enumerate()
@@ -337,12 +340,10 @@ fn external<R: ReadAt, S: TraceSink + Send>(
     let run_ranks: Vec<&[u64]> = rank.chunks(block).collect();
     let mut cursor = vec![0usize; runs];
     let mut staging = vec![0u8; chunk * stride];
-    let mut cur = vec![0u8; chunk * stride];
-    let mut next = vec![0u8; chunk * stride];
     let mut pos = vec![0usize; chunk];
-    let mut assemble = |r0: usize, out: &mut [u8], cursor: &mut [usize]| -> Result<()> {
-        let r1 = (r0 + chunk).min(n);
-        let count = r1 - r0;
+    stream_chunks(n, chunk, stride, hl, sink, |r0, out| {
+        let count = out.len() / stride;
+        let r1 = r0 + count;
         // Slice of each run that holds ranks r0..r1.
         let mut segs = Vec::with_capacity(runs);
         let mut at = 0usize;
@@ -370,31 +371,10 @@ fn external<R: ReadAt, S: TraceSink + Send>(
             .try_for_each(|(first, buf)| tmp.file.read_exact_at(buf, (first * stride) as u64))?;
         let staged = &staging[..count * stride];
         let pos = &pos[..count];
-        out[..count * stride]
-            .par_chunks_mut(stride)
+        out.par_chunks_mut(stride)
             .zip(pos.par_iter())
             .for_each(|(dst, &p)| dst.copy_from_slice(&staged[p * stride..(p + 1) * stride]));
         Ok(())
-    };
-    let mut r0 = 0usize;
-    let mut len = chunk.min(n);
-    assemble(0, &mut cur, &mut cursor)?;
-    loop {
-        let next_r0 = r0 + len;
-        if next_r0 >= n {
-            sink.write_block(&cur[..len * stride], stride, hl)?;
-            break;
-        }
-        let next_len = chunk.min(n - next_r0);
-        let (wrote, built) = rayon::join(
-            || sink.write_block(&cur[..len * stride], stride, hl),
-            || assemble(next_r0, &mut next, &mut cursor),
-        );
-        wrote?;
-        built?;
-        std::mem::swap(&mut cur, &mut next);
-        r0 = next_r0;
-        len = next_len;
-    }
+    })?;
     Ok((runs, n as u64 * stride as u64))
 }

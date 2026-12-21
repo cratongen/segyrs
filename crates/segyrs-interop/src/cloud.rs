@@ -94,11 +94,15 @@ impl ReaderOptions {
                 .parse::<u64>()
                 .map_err(|_| bad("not an integer"))
         };
+        let pos = || match int()? {
+            0 => Err(bad("must be greater than zero")),
+            v => Ok(v),
+        };
         match key {
-            "block_size" => self.block_size = positive(int()?, &bad)?,
+            "block_size" => self.block_size = pos()?,
             "readahead" => self.readahead = int()? as usize,
             "coalesce_gap" => self.coalesce_gap = int()?,
-            "concurrency" => self.concurrency = positive(int()?, &bad)? as usize,
+            "concurrency" => self.concurrency = pos()? as usize,
             "cache_bytes" => self.cache_bytes = Some(int()?),
             "request_timeout" => {
                 let secs = value
@@ -115,14 +119,6 @@ impl ReaderOptions {
             _ => return Ok(false),
         }
         Ok(true)
-    }
-}
-
-fn positive(v: u64, bad: &dyn Fn(&str) -> Error) -> Result<u64> {
-    if v == 0 {
-        Err(bad("must be greater than zero"))
-    } else {
-        Ok(v)
     }
 }
 
@@ -285,11 +281,8 @@ impl Inner {
                         let stop = ext.end.min(end);
                         let src = &data[(cur - start) as usize..(stop - start) as usize];
                         buf[(cur - offset) as usize..(stop - offset) as usize].copy_from_slice(src);
-                        let ahead = ext.ahead;
                         let ext_end = ext.end;
-                        cache.touch(start);
-                        if ahead {
-                            cache.clear_ahead(start);
+                        if cache.touch(start) {
                             self.readahead(&mut cache, ext_end);
                         }
                         cur = stop;
@@ -314,7 +307,7 @@ impl Inner {
                     let b = (a + block).min(self.len);
                     let sequential = a > 0 && cache.find(a - 1).is_some();
                     let mine = cache.reserve(a..b, block, false);
-                    self.make_room(&mut cache);
+                    cache.evict_to(self.cap);
                     if sequential {
                         self.readahead(&mut cache, b);
                     }
@@ -355,7 +348,7 @@ impl Inner {
             return;
         }
         let spans = cache.reserve(from..to, block, true);
-        self.make_room(cache);
+        cache.evict_to(self.cap);
         self.spawn_fetches(spans);
     }
 
@@ -380,13 +373,9 @@ impl Inner {
             budget = budget.saturating_sub(got.iter().map(|r| r.end - r.start).sum());
             spans.extend(got);
         }
-        self.make_room(&mut cache);
+        cache.evict_to(self.cap);
         drop(cache);
         self.spawn_fetches(spans);
-    }
-
-    fn make_room(&self, cache: &mut Cache) {
-        cache.evict_to(self.cap);
     }
 
     /// Fetch spans already reserved as pending by this thread, and wait for them.
@@ -631,20 +620,16 @@ impl Cache {
         }
     }
 
-    fn touch(&mut self, start: u64) {
+    fn touch(&mut self, start: u64) -> bool {
         self.tick += 1;
         let tick = self.tick;
-        if let Some(ext) = self.map.get_mut(&start) {
-            self.lru.remove(&ext.tick);
-            ext.tick = tick;
-            self.lru.insert(tick, start);
-        }
-    }
-
-    fn clear_ahead(&mut self, start: u64) {
-        if let Some(ext) = self.map.get_mut(&start) {
-            ext.ahead = false;
-        }
+        let Some(ext) = self.map.get_mut(&start) else {
+            return false;
+        };
+        self.lru.remove(&ext.tick);
+        ext.tick = tick;
+        self.lru.insert(tick, start);
+        std::mem::take(&mut ext.ahead)
     }
 
     /// Drop least recently used ready extents until `bytes <= cap`. Pending
@@ -707,8 +692,11 @@ fn build_store(
         ..RetryConfig::default()
     };
     macro_rules! configure {
-        ($builder:expr, $key:ty, $name:literal) => {{
-            let mut b = $builder.with_url(url.as_str()).with_retry(retry);
+        ($builder:expr, $key:ty, $name:literal) => {
+            configure!($builder, url.as_str(), $key, $name)
+        };
+        ($builder:expr, $target:expr, $key:ty, $name:literal) => {{
+            let mut b = $builder.with_url($target).with_retry(retry);
             for (k, v) in options {
                 let key: $key = k.parse().map_err(|_| {
                     invalid(format!("unknown storage option {k:?} for {} URLs", $name))
@@ -720,7 +708,11 @@ fn build_store(
     }
     let store: Arc<dyn ObjectStore> = match scheme {
         ObjectStoreScheme::Local => {
-            no_options(options, "file")?;
+            if let Some((k, _)) = options.first() {
+                return Err(invalid(format!(
+                    "unknown storage option {k:?} for file URLs"
+                )));
+            }
             Arc::new(object_store::local::LocalFileSystem::new())
         }
         ObjectStoreScheme::Memory => {
@@ -744,19 +736,12 @@ fn build_store(
             object_store::azure::AzureConfigKey,
             "az"
         ),
-        ObjectStoreScheme::Http => {
-            let base = &url[..url::Position::BeforePath];
-            let mut b = object_store::http::HttpBuilder::new()
-                .with_url(base)
-                .with_retry(retry);
-            for (k, v) in options {
-                let key: object_store::ClientConfigKey = k
-                    .parse()
-                    .map_err(|_| invalid(format!("unknown storage option {k:?} for http URLs")))?;
-                b = b.with_config(key, v.clone());
-            }
-            Arc::new(b.build().map_err(store_error)?)
-        }
+        ObjectStoreScheme::Http => configure!(
+            object_store::http::HttpBuilder::new(),
+            &url[..url::Position::BeforePath],
+            object_store::ClientConfigKey,
+            "http"
+        ),
         other => return Err(invalid(format!("unsupported URL scheme {other:?}"))),
     };
     Ok((store, path))
@@ -774,50 +759,54 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let mut probe = ReaderOptions::default();
-    let mut store_opts = Vec::new();
-    for (k, v) in storage_options {
-        let key = k.as_ref().to_ascii_lowercase();
-        if probe.set(&key, v.as_ref())? {
-            return Err(invalid(format!(
-                "{key:?} tunes the read cache and has no meaning for a write"
-            )));
-        }
-        store_opts.push((key, v.as_ref().to_string()));
-    }
+    let store_opts: Vec<(String, String)> = storage_options
+        .into_iter()
+        .map(|(k, v)| {
+            let key = k.as_ref().to_ascii_lowercase();
+            if ReaderOptions::KEYS.contains(&key.as_str()) {
+                return Err(invalid(format!(
+                    "{key:?} tunes the read cache and has no meaning for a write"
+                )));
+            }
+            Ok((key, v.as_ref().to_string()))
+        })
+        .collect::<Result<_>>()?;
     build_store(location, &store_opts, &ReaderOptions::default())
 }
 
-fn no_options(options: &[(String, String)], scheme: &str) -> Result<()> {
-    match options.first() {
-        Some((k, _)) => Err(invalid(format!(
-            "unknown storage option {k:?} for {scheme} URLs"
-        ))),
-        None => Ok(()),
+fn parse_url(location: &str) -> Option<Url> {
+    let (scheme, _) = location.split_once("://")?;
+    if scheme.len() <= 1 {
+        return None;
     }
+    Url::parse(location).ok()
+}
+
+/// True when `path` is a URL (`scheme://...`), not a local path.
+/// A one-letter scheme is a Windows drive, not a URL.
+pub fn is_url(path: &str) -> bool {
+    parse_url(path).is_some()
 }
 
 /// A URL, or a local path turned into a `file://` URL. A one-letter scheme is a
 /// Windows drive, not a URL.
 fn to_url(location: &str) -> Result<Url> {
-    match Url::parse(location) {
-        Ok(url) if url.scheme().len() > 1 => Ok(url),
-        _ => {
-            // object_store refuses `.` and `..` segments, so fold them here.
-            let mut abs = PathBuf::new();
-            for part in std::path::absolute(location)?.components() {
-                match part {
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        abs.pop();
-                    }
-                    other => abs.push(other),
-                }
+    if let Some(url) = parse_url(location) {
+        return Ok(url);
+    }
+    // object_store refuses `.` and `..` segments, so fold them here.
+    let mut abs = PathBuf::new();
+    for part in std::path::absolute(location)?.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                abs.pop();
             }
-            Url::from_file_path(&abs)
-                .map_err(|_| invalid(format!("{location:?} is neither a URL nor a local path")))
+            other => abs.push(other),
         }
     }
+    Url::from_file_path(&abs)
+        .map_err(|_| invalid(format!("{location:?} is neither a URL nor a local path")))
 }
 
 fn store_error(e: object_store::Error) -> Error {

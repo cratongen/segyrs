@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::file::{File, ReadAt};
-use crate::ops::{header_len, invalid, stream, trace_offset, Budget, OutputSpec, TraceSink};
+use crate::ops::{invalid, stream, Budget, OutputSpec, TraceSink};
 
 /// `Error::FormatChange` unless every file has the first file's sample format,
 /// sample interval, sample count, byte order, and trace-header length (X-35).
@@ -11,12 +11,13 @@ pub fn check_concat<R: ReadAt>(files: &[&File<R>]) -> Result<()> {
         .first()
         .ok_or_else(|| invalid("concat needs at least one file"))?;
     let key = |f: &File<R>| {
+        let l = f.layout();
         (
             f.format(),
-            f.layout().sample_interval_us,
-            f.layout().n_samples,
+            l.sample_interval_us,
+            l.n_samples,
             f.endian(),
-            header_len(f),
+            l.header_len(),
         )
     };
     let want = key(first);
@@ -42,10 +43,11 @@ pub fn concat<R: ReadAt, S: TraceSink + Send>(
     sink.begin(&spec)?;
     let stride = spec.trace_len();
     for file in files {
-        let n = file.layout().n_traces as usize;
+        let layout = file.layout();
+        let n = layout.n_traces as usize;
         let _ra = file.readahead();
         stream(n, stride, spec.trace_header_len, budget, sink, |i, out| {
-            file.reader().read_at(trace_offset(file, i as u64), out)
+            file.reader().read_at(layout.trace_offset(i as u64), out)
         })?;
     }
     sink.finish()?;

@@ -13,9 +13,9 @@ use crate::file::{File, Layout, OpenOptions, ReadAt};
 use crate::header::HeaderField;
 use crate::sample::{Gain, SampleFormat};
 
-use super::binary::{BIN_BYTES, TEXT_BYTES, TRACE_HEADER};
-use super::create::Overlay;
-use super::encode::{encode_header_value, encode_samples, field_label, HeaderValues, SampleData};
+use super::binary::{BIN_BYTES, TEXT_BYTES};
+use super::create::{check_overlay, Overlay};
+use super::encode::{encode_header_value, encode_samples, HeaderValues, SampleData};
 
 /// Traces this short or shorter are patched by reading and rewriting whole
 /// runs, which the edit benchmark measured faster than one `pwrite` per trace
@@ -25,9 +25,9 @@ const COALESCE_STRIDE: u64 = 16 * 1024;
 /// Positional reads from an open file, with an optional byte range replaced
 /// by `patch`. The patch lets the reader's own parser judge an edit before
 /// any byte of it reaches the disk.
-struct Positional<'f> {
-    file: &'f FsFile,
-    patch: Option<(u64, &'f [u8])>,
+pub(super) struct Positional<'f> {
+    pub(super) file: &'f FsFile,
+    pub(super) patch: Option<(u64, &'f [u8])>,
 }
 
 impl ReadAt for Positional<'_> {
@@ -138,19 +138,6 @@ impl Editor {
         &self.layout
     }
 
-    fn header_len(&self) -> usize {
-        (1 + usize::from(self.layout.extra_trace_header_blocks)) * TRACE_HEADER
-    }
-
-    fn stride(&self) -> u64 {
-        self.header_len() as u64
-            + u64::from(self.layout.n_samples) * self.layout.sample_format.width() as u64
-    }
-
-    fn trace_offset(&self, trace: u64) -> u64 {
-        self.layout.data_start + trace * self.stride()
-    }
-
     fn check_trace(&self, trace: u64) -> Result<()> {
         if trace >= self.layout.n_traces {
             return Err(Error::Spec(format!(
@@ -195,30 +182,17 @@ impl Editor {
                 self.check_trace(t)?;
             }
         }
-        let header_len = self.header_len();
+        let header_len = self.layout.header_len();
         let mut lo = usize::MAX;
         let mut hi = 0;
         let mut covered = vec![false; header_len];
         for o in overlays {
-            let f = &o.field;
-            let at = usize::from(f.byte).wrapping_sub(1);
-            if f.byte == 0 || at + f.dtype.width() > header_len {
-                return Err(Error::Spec(format!(
-                    "header field {} is outside the {header_len}-byte trace header",
-                    field_label(f)
-                )));
-            }
-            if let Some(len) = o.values.count() {
-                if len as u64 != n {
-                    return Err(Error::Spec(format!(
-                        "header field {} has {len} values for {n} traces",
-                        field_label(f)
-                    )));
-                }
-            }
+            check_overlay(o, header_len, n)?;
+            let at = usize::from(o.field.byte - 1);
+            let width = o.field.dtype.width();
             lo = lo.min(at);
-            hi = hi.max(at + f.dtype.width());
-            covered[at..at + f.dtype.width()].fill(true);
+            hi = hi.max(at + width);
+            covered[at..at + width].fill(true);
         }
         let span = hi - lo;
         let gaps = covered[lo..hi].iter().any(|c| !c);
@@ -233,7 +207,7 @@ impl Editor {
                 let trace = traces.map(|t| t[i]).unwrap_or(i as u64);
                 if gaps || touches_ns {
                     self.file
-                        .read_exact_at(patch, self.trace_offset(trace) + lo as u64)?;
+                        .read_exact_at(patch, self.layout.trace_offset(trace) + lo as u64)?;
                 }
                 for o in overlays {
                     let at = usize::from(o.field.byte - 1) - lo;
@@ -257,14 +231,14 @@ impl Editor {
         if traces.is_some() {
             order.sort_unstable();
         }
-        let stride = self.stride();
+        let stride = self.layout.stride();
         if stride <= COALESCE_STRIDE {
             self.write_runs(&order, &patches, span, lo as u64)
         } else {
             for &(trace, i) in &order {
                 let patch = &patches[i * span..(i + 1) * span];
                 self.file
-                    .write_all_at(patch, self.trace_offset(trace) + lo as u64)?;
+                    .write_all_at(patch, self.layout.trace_offset(trace) + lo as u64)?;
             }
             Ok(())
         }
@@ -279,8 +253,8 @@ impl Editor {
         span: usize,
         lo: u64,
     ) -> Result<()> {
-        let stride = self.stride();
-        let per_buf = (super::create::available_memory() / 64 / stride).max(1);
+        let stride = self.layout.stride();
+        let per_buf = (crate::ops::available_ram().unwrap_or(1 << 30) / 64 / stride).max(1);
         let mut buf = Vec::new();
         let mut k = 0;
         while k < order.len() {
@@ -296,13 +270,13 @@ impl Editor {
                 let (trace, i) = order[k];
                 self.file.write_all_at(
                     &patches[i * span..(i + 1) * span],
-                    self.trace_offset(trace) + lo,
+                    self.layout.trace_offset(trace) + lo,
                 )?;
             } else {
                 // The run ends at the last patched byte, not the last sample.
                 let len = (end - k - 1) as u64 * stride + lo + span as u64;
                 buf.resize(len as usize, 0);
-                let at = self.trace_offset(first);
+                let at = self.layout.trace_offset(first);
                 self.file.read_exact_at(&mut buf, at)?;
                 for &(trace, i) in &order[k..end] {
                     let o = ((trace - first) * stride + lo) as usize;
@@ -333,8 +307,10 @@ impl Editor {
         let mut buf = vec![0u8; data.len() * format.width()];
         encode_samples(data, format, self.layout.source_endian, self.gain, &mut buf)
             .map_err(|bad| bad.into_error(trace, format))?;
-        self.file
-            .write_all_at(&buf, self.trace_offset(trace) + self.header_len() as u64)?;
+        self.file.write_all_at(
+            &buf,
+            self.layout.trace_offset(trace) + self.layout.header_len() as u64,
+        )?;
         Ok(())
     }
 
@@ -377,10 +353,12 @@ impl Editor {
             })
             .find_first(Result::is_err)
             .unwrap_or(Ok(()))?;
-        let header_len = self.header_len() as u64;
+        let header_len = self.layout.header_len() as u64;
         for (i, chunk) in buf.chunks_exact(width).enumerate() {
-            self.file
-                .write_all_at(chunk, self.trace_offset(first + i as u64) + header_len)?;
+            self.file.write_all_at(
+                chunk,
+                self.layout.trace_offset(first + i as u64) + header_len,
+            )?;
         }
         Ok(())
     }

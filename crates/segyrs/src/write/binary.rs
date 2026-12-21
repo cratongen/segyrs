@@ -1,17 +1,17 @@
 //! Binary-header and textual-header building blocks for the writer.
 
 use crate::ebcdic;
-use crate::endian::Endian;
+use crate::endian::{self, Endian};
 use crate::error::{Error, Result};
 use crate::file::Revision;
-use crate::header::{FieldValue, HeaderSpec};
+use crate::header::STANDARD_FIELDS;
 use crate::text::TextEncoding;
 
-use super::encode::{put_field, reorder_word};
+use super::encode::reorder_word;
 
-pub(crate) const TEXT_BYTES: usize = 3200;
-pub(crate) const BIN_BYTES: usize = 400;
-pub(crate) const TRACE_HEADER: usize = 240;
+pub(crate) const TEXT_BYTES: usize = crate::file::TEXT_BYTES as usize;
+pub(crate) const BIN_BYTES: usize = crate::file::BIN_BYTES as usize;
+pub(crate) const TRACE_HEADER: usize = crate::file::TRACE_HEADER as usize;
 
 // Offsets inside the 400-byte binary header (file byte minus 3201).
 pub(crate) const INTERVAL: usize = 16;
@@ -28,50 +28,19 @@ pub(crate) const EXTRA_HEADERS: usize = 306;
 pub(crate) const N_TRACES: usize = 312;
 pub(crate) const FIRST_TRACE: usize = 320;
 
-/// Multi-byte words of the rev 2.1 binary header, as (offset, width).
+/// Multi-byte words of the rev 2.1 binary header, as `(start, width, count)`.
 /// The endian signature at 96 is rewritten, not reordered.
-const BINARY_WORDS: &[(usize, usize)] = &[
-    (0, 4),
-    (4, 4),
-    (8, 4),
-    (12, 2),
-    (14, 2),
-    (16, 2),
-    (18, 2),
-    (20, 2),
-    (22, 2),
-    (24, 2),
-    (26, 2),
-    (28, 2),
-    (30, 2),
-    (32, 2),
-    (34, 2),
-    (36, 2),
-    (38, 2),
-    (40, 2),
-    (42, 2),
-    (44, 2),
-    (46, 2),
-    (48, 2),
-    (50, 2),
-    (52, 2),
-    (54, 2),
-    (56, 2),
-    (58, 2),
-    (60, 4),
-    (64, 4),
-    (68, 4),
-    (72, 8),
-    (80, 8),
-    (88, 4),
-    (92, 4),
-    (302, 2),
-    (304, 2),
-    (306, 4),
-    (310, 2),
-    (312, 8),
-    (320, 8),
-    (328, 4),
+const BINARY_WORD_RUNS: &[(usize, usize, usize)] = &[
+    (0, 4, 3),
+    (12, 2, 24),
+    (60, 4, 3),
+    (72, 8, 2),
+    (88, 4, 2),
+    (302, 2, 2),
+    (306, 4, 1),
+    (310, 2, 1),
+    (312, 8, 2),
+    (328, 4, 1),
 ];
 
 pub(crate) fn revision_bytes(revision: Revision) -> (u8, u8) {
@@ -89,31 +58,20 @@ pub(crate) fn reorder_binary(bin: &mut [u8], from: Endian, to: Endian) {
     if from == to {
         return;
     }
-    let signed = binary_signature(bin).is_some();
-    for &(off, width) in BINARY_WORDS {
-        reorder_word(&mut bin[off..off + width], from, to);
+    let signed = endian::signature_in(bin, SIGNATURE).is_some();
+    for &(start, width, count) in BINARY_WORD_RUNS {
+        for i in 0..count {
+            let off = start + i * width;
+            reorder_word(&mut bin[off..off + width], from, to);
+        }
     }
     if signed {
         put_signature(bin, to);
     }
 }
 
-/// The rev 2 byte-order signature inside a 400-byte binary header.
-pub(crate) fn binary_signature(bin: &[u8]) -> Option<Endian> {
-    match &bin[SIGNATURE..SIGNATURE + 4] {
-        [1, 2, 3, 4] => Some(Endian::Big),
-        [4, 3, 2, 1] => Some(Endian::Little),
-        [2, 1, 4, 3] => Some(Endian::Pair),
-        _ => None,
-    }
-}
-
 pub(crate) fn put_signature(bin: &mut [u8], endian: Endian) {
-    put_field(
-        &mut bin[SIGNATURE..SIGNATURE + 4],
-        FieldValue::U32(0x0102_0304),
-        endian,
-    );
+    endian::put_u32(bin, SIGNATURE, 0x0102_0304, endian);
 }
 
 /// Move every standard trace-header word (the rev 1 / rev 2.1 field list) from
@@ -133,31 +91,10 @@ pub(crate) fn reorder_trace_header(
 }
 
 pub(crate) fn standard_words() -> Vec<(usize, usize)> {
-    HeaderSpec::standard()
-        .fields
+    STANDARD_FIELDS
         .iter()
-        .map(|f| (usize::from(f.byte - 1), f.dtype.width()))
+        .map(|&(byte, dtype, _)| (usize::from(byte - 1), dtype.width()))
         .collect()
-}
-
-pub(crate) fn put_u16(bin: &mut [u8], off: usize, v: u16, endian: Endian) {
-    put_field(&mut bin[off..off + 2], FieldValue::U16(v), endian);
-}
-
-pub(crate) fn put_i16(bin: &mut [u8], off: usize, v: i16, endian: Endian) {
-    put_field(&mut bin[off..off + 2], FieldValue::I16(v), endian);
-}
-
-pub(crate) fn put_u32(bin: &mut [u8], off: usize, v: u32, endian: Endian) {
-    put_field(&mut bin[off..off + 4], FieldValue::U32(v), endian);
-}
-
-pub(crate) fn put_u64(bin: &mut [u8], off: usize, v: u64, endian: Endian) {
-    put_field(&mut bin[off..off + 8], FieldValue::I64(v as i64), endian);
-}
-
-pub(crate) fn put_f64(bin: &mut [u8], off: usize, v: f64, endian: Endian) {
-    put_field(&mut bin[off..off + 8], FieldValue::F64(v), endian);
 }
 
 /// One 3200-byte textual block from up to 40 cards of up to 80 characters.
@@ -172,6 +109,7 @@ pub fn text_block(cards: &[&str], encoding: TextEncoding) -> Result<Vec<u8>> {
             cards.len()
         )));
     }
+    let pad = encode_char(' ', encoding).expect("space encodes");
     let mut block = Vec::with_capacity(TEXT_BYTES);
     for (i, card) in cards.iter().enumerate() {
         let n = card.chars().count();
@@ -190,10 +128,8 @@ pub fn text_block(cards: &[&str], encoding: TextEncoding) -> Result<Vec<u8>> {
                 ))
             })?);
         }
-        let pad = encode_char(' ', encoding).expect("space encodes");
         block.extend(std::iter::repeat_n(pad, 80 - n));
     }
-    let pad = encode_char(' ', encoding).expect("space encodes");
     block.resize(TEXT_BYTES, pad);
     Ok(block)
 }

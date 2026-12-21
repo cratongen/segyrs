@@ -7,8 +7,6 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
 from . import _segyrs
 
 if TYPE_CHECKING:
@@ -44,15 +42,8 @@ def normalize_options(options: Mapping[str, Any] | None) -> dict[str, str] | Non
     for key, value in options.items():
         if not isinstance(key, str):
             raise TypeError(f"storage option names are strings, got {key!r}")
-        if isinstance(value, bool):
-            value = "true" if value else "false"
-        out[key] = str(value)
+        out[key] = ("true" if value else "false") if isinstance(value, bool) else str(value)
     return out
-
-
-def prefetch(file: _segyrs.File, traces: np.ndarray) -> None:
-    """Fetch ``traces`` in coalesced parallel requests when the file is remote."""
-    _segyrs.prefetch(file, traces)
 
 
 def to_zarr(

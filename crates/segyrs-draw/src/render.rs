@@ -7,7 +7,7 @@ use segyrs::{apply_scalar, ReadAt};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::clip::usable;
-use crate::color::{lut_index, Style, Wiggle};
+use crate::color::{lut_index, Polarity, Style, Wiggle};
 use crate::font;
 use crate::plane::{fmt_num, PlaneSpec, Section};
 use crate::source::{Dim, Source};
@@ -37,7 +37,9 @@ pub struct Image {
 }
 
 impl Image {
-    fn new(width: usize, height: usize) -> Self {
+    fn new(pw: usize, ph: usize) -> Self {
+        let (ml, mr, mt, mb) = MARGINS;
+        let (width, height) = (pw + ml + mr, ph + mt + mb);
         Self {
             width,
             height,
@@ -83,12 +85,38 @@ pub fn effective_clip(section: &Section, style: &Style) -> f32 {
     base / gain
 }
 
+/// Horizontal wiggle displacement in pixels for sample `v`, effective `clip`,
+/// maximum excursion `exc`, and polarity `flip` (`true` for reversed).
+/// NaN values produce `0.0`.
+#[inline]
+pub fn wiggle_displacement(v: f32, clip: f32, exc: f32, flip: bool) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        let sign = if flip { -1.0 } else { 1.0 };
+        (v * sign / clip).clamp(-1.0, 1.0) * exc
+    }
+}
+
+fn clip_text(clip: f32, style: &Style, auto: &str) -> String {
+    let src = if style.clip.is_some() { "set" } else { auto };
+    format!("clip ±{} ({src})", fmt_num(f64::from(clip)))
+}
+
 /// Draw a section with its axes. The plot area is `section.pixels`.
 pub fn render(section: &Section, style: &Style) -> Image {
+    render_inner(
+        section,
+        style,
+        effective_clip(section, style),
+        wiggle_note(section, style).as_deref(),
+    )
+}
+
+fn render_inner(section: &Section, style: &Style, clip: f32, note: Option<&str>) -> Image {
     let (pw, ph) = section.pixels;
-    let (ml, mr, mt, mb) = MARGINS;
-    let mut img = Image::new(pw + ml + mr, ph + mt + mb);
-    let clip = effective_clip(section, style);
+    let (ml, _, mt, _) = MARGINS;
+    let mut img = Image::new(pw, ph);
     let stride = img.width * 4;
     let cols: Vec<usize> = (0..pw).map(|px| px * section.width / pw).collect();
     let lut = style.colormap.lut();
@@ -98,9 +126,9 @@ pub fn render(section: &Section, style: &Style) -> Image {
         .for_each(|(py, line)| {
             let row = py * section.height / ph;
             let src = &section.values[row * section.width..(row + 1) * section.width];
-            for (px, col) in cols.iter().enumerate() {
-                let c = match lut_index(src[*col], clip, style.polarity) {
-                    _ if !style.density && !src[*col].is_nan() => [255, 255, 255, 255],
+            for (px, &col) in cols.iter().enumerate() {
+                let c = match lut_index(src[col], clip, style.polarity) {
+                    Some(_) if !style.density => [255, 255, 255, 255],
                     Some(i) => lut[i as usize],
                     None => HATCH[((px + py) / 4) % 2],
                 };
@@ -111,33 +139,22 @@ pub fn render(section: &Section, style: &Style) -> Image {
     if style.wiggle != Wiggle::Off {
         draw_wiggles(&mut img, section, style, clip);
     }
-    frame(&mut img, pw, ph);
-    let x_to_px = |v: f64| label_pixel(&section.x.labels, v, pw);
-    let y_to_px = |v: f64| label_pixel(&section.y.labels, v, ph);
-    x_ticks(&mut img, &section.x.labels, pw, ph, &x_to_px);
-    y_ticks(&mut img, &section.y.labels, ph, &y_to_px);
-    let source = if style.clip.is_some() {
-        "set"
-    } else {
-        "p98 of view"
-    };
     let title = format!(
-        "{}   clip ±{} ({source})   {}",
+        "{}   {}   {}",
         section.title(),
-        fmt_num(f64::from(clip)),
+        clip_text(clip, style, "p98 of view"),
         style.colormap.as_str()
     );
-    img.text(&title, ml as i64, 4);
-    if let Some(note) = wiggle_note(section, style) {
-        img.text(&note, ml as i64, 16);
+    draw_chrome(&mut img, pw, ph, &title, &section.x.name, &section.y.name);
+    draw_ticks(&mut img, &section.x.labels, pw, Some(ph), |v| {
+        label_pixel(&section.x.labels, v, pw)
+    });
+    draw_ticks(&mut img, &section.y.labels, ph, None, |v| {
+        label_pixel(&section.y.labels, v, ph)
+    });
+    if let Some(note) = note {
+        img.text(note, ml as i64, 16);
     }
-    img.text(&section.y.name, 4, 16);
-    let xn = &section.x.name;
-    img.text(
-        xn,
-        (ml + pw / 2) as i64 - font::width(xn) as i64 / 2,
-        (mt + ph + 26) as i64,
-    );
     img
 }
 
@@ -183,7 +200,7 @@ fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
         return;
     };
     let exc = style.xcur * spacing;
-    let sign = style.polarity.sign();
+    let flip = style.polarity == Polarity::Reversed;
     let mut paint = Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
@@ -198,14 +215,7 @@ fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
         }
         let xc = (c as f32 + 0.5) * spacing;
         let dx: Vec<f32> = (0..s.height)
-            .map(|r| {
-                let v = s.value(c, r);
-                if v.is_nan() {
-                    0.0
-                } else {
-                    (v * sign / clip).clamp(-1.0, 1.0) * exc
-                }
-            })
+            .map(|r| wiggle_displacement(s.value(c, r), clip, exc, flip))
             .collect();
         if style.wiggle == Wiggle::Area {
             // Positive lobes, with the zero crossings interpolated.
@@ -214,8 +224,7 @@ fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
             for r in 0..s.height {
                 if r > 0 && (dx[r - 1] > 0.0) != (dx[r] > 0.0) {
                     let f = dx[r - 1] / (dx[r - 1] - dx[r]);
-                    let y = row_y(r - 1) + f * (row_y(r) - row_y(r - 1));
-                    pb.line_to(xc, y);
+                    pb.line_to(xc, row_y(r - 1) + f * (row_y(r) - row_y(r - 1)));
                 }
                 pb.line_to(xc + dx[r].max(0.0), row_y(r));
             }
@@ -233,7 +242,7 @@ fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
         }
         let mut pb = PathBuilder::new();
         pb.move_to(xc + dx[0], row_y(0));
-        for (r, d) in dx.iter().enumerate().skip(1) {
+        for (r, &d) in dx.iter().enumerate().skip(1) {
             pb.line_to(xc + d, row_y(r));
         }
         if s.height == 1 {
@@ -245,27 +254,26 @@ fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
     }
     // Composite the premultiplied pixmap over the plot area.
     let (ml, _, mt, _) = MARGINS;
-    let src = pm.data();
-    for y in 0..ph {
-        for x in 0..pw {
-            let si = (y * pw + x) * 4;
-            let a = u32::from(src[si + 3]);
-            if a == 0 {
-                continue;
-            }
-            let di = ((mt + y) * img.width + ml + x) * 4;
-            for ch in 0..3 {
-                let d = u32::from(img.rgba[di + ch]);
-                img.rgba[di + ch] = (u32::from(src[si + ch]) + d * (255 - a) / 255).min(255) as u8;
-            }
+    for (idx, px) in pm.data().chunks_exact(4).enumerate() {
+        let a = u32::from(px[3]);
+        if a == 0 {
+            continue;
+        }
+        let di = ((mt + idx / pw) * img.width + ml + idx % pw) * 4;
+        for (dst, &src) in img.rgba[di..di + 3].iter_mut().zip(&px[..3]) {
+            *dst = (u32::from(src) + u32::from(*dst) * (255 - a) / 255).min(255) as u8;
         }
     }
 }
 
-fn frame(img: &mut Image, pw: usize, ph: usize) {
+fn draw_chrome(img: &mut Image, pw: usize, ph: usize, title: &str, x_name: &str, y_name: &str) {
     let (ml, _, mt, _) = MARGINS;
-    let (l, t) = (ml as i64 - 1, mt as i64 - 1);
-    let (r, b) = ((ml + pw) as i64, (mt + ph) as i64);
+    let (l, t, r, b) = (
+        ml as i64 - 1,
+        mt as i64 - 1,
+        (ml + pw) as i64,
+        (mt + ph) as i64,
+    );
     for x in l..=r {
         img.put(x, t, INK);
         img.put(x, b, INK);
@@ -274,6 +282,13 @@ fn frame(img: &mut Image, pw: usize, ph: usize) {
         img.put(l, y, INK);
         img.put(r, y, INK);
     }
+    img.text(title, ml as i64, 4);
+    img.text(y_name, 4, 16);
+    img.text(
+        x_name,
+        (ml + pw / 2) as i64 - font::width(x_name) as i64 / 2,
+        (mt + ph + 26) as i64,
+    );
 }
 
 /// Fractional pixel of coordinate `v` along an axis whose data positions
@@ -288,12 +303,8 @@ fn label_pixel(labels: &[f64], v: f64, pixels: usize) -> Option<f64> {
         return (v == labels[0]).then_some(0.5 * scale);
     }
     let inc = labels[n - 1] >= labels[0];
-    let (lo, hi) = if inc {
-        (labels[0], labels[n - 1])
-    } else {
-        (labels[n - 1], labels[0])
-    };
-    if v < lo || v > hi {
+    let (lo, hi) = (labels[0].min(labels[n - 1]), labels[0].max(labels[n - 1]));
+    if !(lo..=hi).contains(&v) {
         return None;
     }
     // First position whose label is at or past v in drawing order.
@@ -302,8 +313,7 @@ fn label_pixel(labels: &[f64], v: f64, pixels: usize) -> Option<f64> {
         0.0
     } else {
         let (a, b) = (labels[k - 1], labels[k.min(n - 1)]);
-        let f = if b != a { (v - a) / (b - a) } else { 0.0 };
-        (k - 1) as f64 + f
+        (k - 1) as f64 + if b != a { (v - a) / (b - a) } else { 0.0 }
     };
     Some((p + 0.5) * scale)
 }
@@ -346,52 +356,34 @@ fn tick_label(v: f64, step: f64) -> String {
     }
 }
 
-fn whole(labels: &[f64]) -> bool {
-    labels.len() > 2 && labels.iter().all(|v| v.fract() == 0.0)
-}
-
-fn axis_ends(labels: &[f64]) -> (f64, f64) {
-    (
-        labels.first().copied().unwrap_or(0.0),
-        labels.last().copied().unwrap_or(0.0),
-    )
-}
-
-fn x_ticks(
+fn draw_ticks(
     img: &mut Image,
     labels: &[f64],
-    pw: usize,
-    ph: usize,
-    to_px: &dyn Fn(f64) -> Option<f64>,
+    span: usize,
+    bottom: Option<usize>,
+    to_px: impl Fn(f64) -> Option<f64>,
 ) {
     let (ml, _, mt, _) = MARGINS;
-    let (a, b) = axis_ends(labels);
-    let (ticks, step) = tick_values(a, b, (pw / 70).max(2), whole(labels));
-    let base = (mt + ph) as i64;
+    let (a, b) = (
+        labels.first().copied().unwrap_or(0.0),
+        labels.last().copied().unwrap_or(0.0),
+    );
+    let whole = labels.len() > 2 && labels.iter().all(|v| v.fract() == 0.0);
+    let step_px = if bottom.is_some() { 70 } else { 40 };
+    let (ticks, step) = tick_values(a, b, (span / step_px).max(2), whole);
     for v in ticks {
-        let Some(px) = to_px(v) else { continue };
-        let x = ml as i64 + px as i64;
-        for d in 1..=4 {
-            img.put(x, base + d, INK);
-        }
+        let Some(p) = to_px(v) else { continue };
         let s = tick_label(v, step);
-        img.text(&s, x - font::width(&s) as i64 / 2, base + 7);
-    }
-}
-
-fn y_ticks(img: &mut Image, labels: &[f64], ph: usize, to_px: &dyn Fn(f64) -> Option<f64>) {
-    let (ml, _, mt, _) = MARGINS;
-    let (a, b) = axis_ends(labels);
-    let (ticks, step) = tick_values(a, b, (ph / 40).max(2), whole(labels));
-    let left = ml as i64 - 1;
-    for v in ticks {
-        let Some(py) = to_px(v) else { continue };
-        let y = mt as i64 + py as i64;
-        for d in 1..=4 {
-            img.put(left - d, y, INK);
+        let w = font::width(&s) as i64;
+        if let Some(ph) = bottom {
+            let (x, base) = (ml as i64 + p as i64, (mt + ph) as i64);
+            (1..=4).for_each(|d| img.put(x, base + d, INK));
+            img.text(&s, x - w / 2, base + 7);
+        } else {
+            let (y, left) = (mt as i64 + p as i64, ml as i64 - 1);
+            (1..=4).for_each(|d| img.put(left - d, y, INK));
+            img.text(&s, left - 7 - w, y - 3);
         }
-        let s = tick_label(v, step);
-        img.text(&s, left - 7 - font::width(&s) as i64, y - 3);
     }
 }
 
@@ -425,39 +417,35 @@ pub fn picture<R: ReadAt + 'static>(
     } else {
         source.section(spec)?
     };
-    let png = render(&section, style).to_png()?;
     let clip = effective_clip(&section, style);
     let note = wiggle_note(&section, style);
+    let png = render_inner(&section, style, clip, note.as_deref()).to_png()?;
+    let title = if section.fixed.is_empty() {
+        "whole volume".to_string()
+    } else {
+        section.title()
+    };
+    let pol = if style.polarity == Polarity::Reversed {
+        ", reversed"
+    } else {
+        ""
+    };
+    let wig = match (style.wiggle, &note) {
+        (_, Some(n)) => format!(" | {n}"),
+        (Wiggle::Off, None) => String::new(),
+        (Wiggle::Area, None) => " | area".to_string(),
+        (Wiggle::Line, None) => " | wiggle".to_string(),
+    };
     let text = format!(
-        "segyrs section: {} | x {} ({} positions), y {} ({} positions) | grid {}x{} | clip ±{} ({}) | {}{}{}",
-        if section.fixed.is_empty() {
-            "whole volume".to_string()
-        } else {
-            section.title()
-        },
+        "segyrs section: {title} | x {} ({} positions), y {} ({} positions) | grid {}x{} | {} | {}{pol}{wig}",
         section.x.name,
         section.x.labels.len(),
         section.y.name,
         section.y.labels.len(),
         section.width,
         section.height,
-        fmt_num(f64::from(clip)),
-        if style.clip.is_some() {
-            "set"
-        } else {
-            "p98 of drawn view"
-        },
+        clip_text(clip, style, "p98 of drawn view"),
         style.colormap.as_str(),
-        if style.polarity == crate::Polarity::Reversed {
-            ", reversed"
-        } else {
-            ""
-        },
-        match (style.wiggle, &note) {
-            (_, Some(n)) => format!(" | {n}"),
-            (Wiggle::Off, None) => String::new(),
-            (w, None) => format!(" | {}", if w == Wiggle::Area { "area" } else { "wiggle" }),
-        },
     );
     Ok(Picture {
         png,
@@ -479,11 +467,14 @@ pub fn notebook<R: ReadAt + 'static>(
 ) -> Result<Picture> {
     let mut spec = PlaneSpec::new(fixed.to_vec(), NOTEBOOK_PIXELS.0, NOTEBOOK_PIXELS.1);
     spec.live = live;
-    let style = Style {
-        clip,
-        ..Style::default()
-    };
-    picture(source, &spec, &style)
+    picture(
+        source,
+        &spec,
+        &Style {
+            clip,
+            ..Style::default()
+        },
+    )
 }
 
 /// A map of `cdp_x` against `cdp_y` (scalars applied), one dot per trace,
@@ -494,60 +485,57 @@ pub fn map_image<R: ReadAt + 'static>(source: &Source<R>, pw: usize, ph: usize) 
         return Err(Error::Empty("pixel grid has no pixels"));
     }
     let f = source.file();
-    let xs: Vec<f64> = f
-        .cdp_x()
-        .iter()
-        .zip(f.scalco())
-        .map(|(v, s)| apply_scalar(*v, *s))
-        .collect();
-    let ys: Vec<f64> = f
-        .cdp_y()
-        .iter()
-        .zip(f.scalco())
-        .map(|(v, s)| apply_scalar(*v, *s))
-        .collect();
+    let scaled = |vals: &[i32]| -> Vec<f64> {
+        vals.iter()
+            .zip(f.scalco())
+            .map(|(&v, &s)| apply_scalar(v, s))
+            .collect()
+    };
+    let (xs, ys) = (scaled(f.cdp_x()), scaled(f.cdp_y()));
     if xs.is_empty() {
         return Err(Error::Empty("no traces to map"));
     }
     let span = |v: &[f64]| {
-        let lo = v.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        (lo, hi)
+        (
+            v.iter().copied().fold(f64::INFINITY, f64::min),
+            v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        )
     };
-    let (x0, x1) = span(&xs);
-    let (y0, y1) = span(&ys);
+    let ((x0, x1), (y0, y1)) = (span(&xs), span(&ys));
     let pad = 0.05 * (x1 - x0).max(y1 - y0).max(1.0);
     let scale = (pw as f64 / (x1 - x0 + 2.0 * pad)).min(ph as f64 / (y1 - y0 + 2.0 * pad));
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let to_x = move |v: f64| (v - cx) * scale + pw as f64 / 2.0;
     let to_y = move |v: f64| ph as f64 / 2.0 - (v - cy) * scale;
-    let (ml, mr, mt, mb) = MARGINS;
-    let mut img = Image::new(pw + ml + mr, ph + mt + mb);
-    for (x, y) in xs.iter().zip(&ys) {
-        let (px, py) = (to_x(*x) as i64, to_y(*y) as i64);
+    let (ml, _, mt, _) = MARGINS;
+    let mut img = Image::new(pw, ph);
+    for (&x, &y) in xs.iter().zip(&ys) {
+        let (px, py) = (to_x(x) as i64, to_y(y) as i64);
         for dy in -1..=1 {
             for dx in -1..=1 {
                 let (qx, qy) = (px + dx, py + dy);
-                if qx >= 0 && qy >= 0 && (qx as usize) < pw && (qy as usize) < ph {
+                if (0..pw as i64).contains(&qx) && (0..ph as i64).contains(&qy) {
                     img.put(ml as i64 + qx, mt as i64 + qy, INK);
                 }
             }
         }
     }
-    frame(&mut img, pw, ph);
+    draw_chrome(
+        &mut img,
+        pw,
+        ph,
+        &format!("map of {} traces (headers only)", xs.len()),
+        "cdp_x",
+        "cdp_y",
+    );
     let xl = [cx - pw as f64 / 2.0 / scale, cx + pw as f64 / 2.0 / scale];
     let yl = [cy + ph as f64 / 2.0 / scale, cy - ph as f64 / 2.0 / scale];
-    let x_px = |v: f64| (v >= xl[0] && v <= xl[1]).then(|| to_x(v));
-    let y_px = |v: f64| (v <= yl[0] && v >= yl[1]).then(|| to_y(v));
-    x_ticks(&mut img, &xl, pw, ph, &x_px);
-    y_ticks(&mut img, &yl, ph, &y_px);
-    img.text(
-        &format!("map of {} traces (headers only)", xs.len()),
-        ml as i64,
-        4,
-    );
-    img.text("cdp_y", 4, 16);
-    img.text("cdp_x", (ml + pw / 2) as i64 - 15, (mt + ph + 26) as i64);
+    draw_ticks(&mut img, &xl, pw, Some(ph), |v| {
+        (xl[0]..=xl[1]).contains(&v).then(|| to_x(v))
+    });
+    draw_ticks(&mut img, &yl, ph, None, |v| {
+        (yl[1]..=yl[0]).contains(&v).then(|| to_y(v))
+    });
     Ok(img)
 }
 

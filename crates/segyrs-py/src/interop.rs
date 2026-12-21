@@ -18,24 +18,13 @@ use pyo3::types::{PyCapsule, PyDict};
 
 use segyrs::bridge::{RawReader, CAPSULE_NAME};
 use segyrs::{OpenOptions, ReadAt, ScanOptions};
-use segyrs_interop::cloud::{store_for, ObjectReader};
+use segyrs_interop::cloud::{is_url, store_for, ObjectReader};
 use segyrs_interop::zarr::{export, DirSink, ObjectSink, Sink, ZarrOptions};
 
 use crate::{to_py, File};
 
 /// The byte source behind every Python `File`: a mapped file or an object-store reader.
 pub(crate) type Source = Arc<dyn ReadAt>;
-
-/// `Some(scheme)` for `scheme://...`. A one-letter scheme is a Windows drive.
-fn url_scheme(location: &str) -> Option<&str> {
-    let (scheme, _) = location.split_once("://")?;
-    let valid = scheme.len() > 1
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    valid.then_some(scheme)
-}
 
 fn local_only(storage_options: &Option<HashMap<String, String>>, what: &str) -> PyResult<()> {
     match storage_options {
@@ -54,7 +43,7 @@ pub(crate) fn open(
     options: &OpenOptions,
     scan: &ScanOptions,
 ) -> PyResult<segyrs::File<Source>> {
-    let url = path.to_str().filter(|p| url_scheme(p).is_some());
+    let url = path.to_str().filter(|p| is_url(p));
     match url {
         Some(url) => {
             if scan.index_cache.is_some() {
@@ -101,21 +90,21 @@ fn prefetch(py: Python<'_>, file: &File, traces: PyReadonlyArray1<'_, i64>) -> P
         return Ok(());
     }
     let n = inner.layout().n_traces;
-    let start = inner.layout().data_start;
-    let stride = inner.stride();
-    let ranges = traces
+    let list: Vec<u64> = traces
         .as_array()
         .iter()
         .map(|&t| {
             u64::try_from(t)
                 .ok()
                 .filter(|&t| t < n)
-                .map(|t| start + t * stride..start + (t + 1) * stride)
                 .ok_or_else(|| PyValueError::new_err(format!("trace {t} is out of range 0..{n}")))
         })
-        .collect::<PyResult<Vec<_>>>()?;
-    py.detach(|| inner.reader().prefetch(&ranges))
-        .map_err(to_py)
+        .collect::<PyResult<_>>()?;
+    py.detach(|| {
+        let ranges = segyrs_interop::trace_ranges(inner, list);
+        inner.reader().prefetch(&ranges)
+    })
+    .map_err(to_py)
 }
 
 /// Write the whole file as a Zarr v3 group at `dest`, a directory or a URL.
@@ -139,7 +128,7 @@ fn zarr_export<'py>(
     if let Some(bytes) = target_chunk_bytes {
         opts.target_chunk_bytes = bytes;
     }
-    let sink: Box<dyn Sink> = if url_scheme(dest).is_some() {
+    let sink: Box<dyn Sink> = if is_url(dest) {
         let opts = storage_options.unwrap_or_default();
         let (store, prefix) = py.detach(|| store_for(dest, &opts)).map_err(to_py)?;
         Box::new(ObjectSink::new(store, prefix))
@@ -151,18 +140,18 @@ fn zarr_export<'py>(
     let done = py
         .detach(|| export(inner, sink.as_ref(), &opts))
         .map_err(to_py)?;
-    let out = PyDict::new(py);
-    out.set_item("dims", done.dims)?;
-    out.set_item("shape", done.shape)?;
-    out.set_item("chunks", done.chunks)?;
-    out.set_item("data_type", done.data_type)?;
-    out.set_item("chunks_written", done.chunks_written)?;
-    out.set_item("chunks_missing", done.chunks_missing)?;
-    Ok(out)
+    Ok(py_dict!(
+        py,
+        "dims" => done.dims,
+        "shape" => done.shape,
+        "chunks" => done.chunks,
+        "data_type" => done.data_type,
+        "chunks_written" => done.chunks_written,
+        "chunks_missing" => done.chunks_missing,
+    ))
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(prefetch, m)?)?;
-    m.add_function(wrap_pyfunction!(zarr_export, m)?)?;
+    add_fns!(m, prefetch, zarr_export);
     Ok(())
 }

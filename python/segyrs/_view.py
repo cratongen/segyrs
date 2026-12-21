@@ -120,20 +120,13 @@ class _NotDrawable(ValueError):
 
 
 def _drawer(vol: Volume) -> _segyrs.Drawer:
-    """The Volume's open file, wrapped for drawing once. It shares the File's
-    header scan and trace index, so nothing is scanned twice, and a remote
-    (object-store) Volume draws through the same reader."""
     src = vol._src
-    drawer = getattr(src, "drawer", None)
-    if drawer is None:
-        drawer = _segyrs.Drawer(src.file, depth=src.vertical == "depth")
-        src.drawer = drawer
-    return drawer
+    if getattr(src, "drawer", None) is None:
+        src.drawer = _segyrs.Drawer(src.file, depth=src.vertical == "depth")
+    return src.drawer
 
 
 def _run(p: np.ndarray, d: str, what: str) -> tuple[tuple[str, int, int, int], str | None]:
-    """``(d, start, stop, step)`` for ascending positions with a constant step,
-    or the reason they are not (a scattered list, a descending slice)."""
     start = int(p[0])
     step = int(p[1] - p[0]) if len(p) > 1 else 1
     stop = start + step * (len(p) - 1) + 1
@@ -147,33 +140,21 @@ def _run(p: np.ndarray, d: str, what: str) -> tuple[tuple[str, int, int, int], s
 def _plane(
     vol: Volume,
 ) -> tuple[list[tuple[str, int]], list[tuple[str, int, int, int]], str | None]:
-    """The selection as positions in the opened file.
+    from ._volume import _axis_labels
 
-    Returns the fixed ``(dim, position)`` pairs, the ``(dim, start, stop, step)``
-    window of every free dim, and why it cannot be drawn (or ``None``). A free
-    dim must be ascending positions with a constant step (a slice such as
-    ``slice(0, 1000, 10)``); the picture reads every ``step``-th position.
-    """
     src = vol._src
     g = src.geometry
-    axes = tuple(g.axes) if g.is_grid else ("trace",)
-    counts = (
-        [
-            len({"inline": g.inlines, "crossline": g.crosslines, "offset": g.offsets}[a])
-            for a in axes
-        ]
-        if g.is_grid
-        else [src.n]
-    )
-    dims = tuple(d for d in ("inline", "crossline", "offset", "trace") if d in axes)
-    traces = vol._traces
-    if traces.size == 0:
+    axes = g.axes if g.is_grid else ("trace",)
+    counts = [len(_axis_labels(g)[a]) for a in axes] if g.is_grid else [src.n]
+    if vol._traces.size == 0:
         return [], [], "the selection is empty"
-    pos = np.unravel_index(traces, counts)
+    pos = np.unravel_index(vol._traces, counts)
     fixed: list[tuple[str, int]] = []
     ranges: list[tuple[str, int, int, int]] = []
     problem = None
-    for d in dims:
+    for d in ("inline", "crossline", "offset", "trace"):
+        if d not in axes:
+            continue
         p = pos[axes.index(d)]
         if d not in vol._tdims:
             fixed.append((d, int(p.flat[0])))
@@ -183,8 +164,7 @@ def _plane(
         window, why = _run(line, d, "positions")
         problem = problem or why
         ranges.append(window)
-    v = vol._vsel
-    vertical = src.vertical
+    v, vertical = vol._vsel, src.vertical
     if isinstance(v, int):
         fixed.append((vertical, v))
     else:
@@ -200,8 +180,11 @@ def _plane(
 
 
 def _clip(vmin: float | None, vmax: float | None) -> float | None:
-    vals = [abs(float(v)) for v in (vmin, vmax) if v is not None]
-    return max(vals) if vals else None
+    return max((abs(float(v)) for v in (vmin, vmax) if v is not None), default=None)
+
+
+def _wiggle(wiggle: str | None, every: int) -> str:
+    return ("line" if every > 1 else "off") if wiggle is None else wiggle
 
 
 def _live(vol: Volume) -> np.ndarray | None:
@@ -223,28 +206,10 @@ def plot(
     width: int = NOTEBOOK_PIXELS[0],
     height: int = NOTEBOOK_PIXELS[1],
 ) -> Picture:
-    """Draw this Volume's plane to a PNG. Reads only that plane's traces.
-
-    A 2D selection draws that section or slice. A stepped selection
-    (``isel(crossline=slice(0, 1000, 10))``) reads and draws every step-th
-    position only; a scattered list of positions has no picture. A 3D (or 4D) Volume draws its
-    first plane: the first position of the slowest grid axis (and of offset),
-    leaving crossline and time free (roadmap decision 5). With no ``vmin`` or
-    ``vmax`` the clip is the symmetric p98 of the drawn view; otherwise it is
-    ``max(|vmin|, |vmax|)``.
-
-    ``colormap`` is ``"grey"``, ``"seismic"`` or ``"amber"``; ``polarity`` is
-    ``"normal"`` or ``"reversed"``; ``wiggle`` is ``"line"`` or ``"area"``.
-    Wiggles need at least 3 px per trace; below that the picture shows density
-    and ``Picture.note`` says so. ``wiggle_every=N`` draws one trace in N (and
-    reads only those), so a dense section still shows wiggles; it implies
-    ``wiggle="line"``. ``width`` and ``height`` size the plot area in pixels.
-    """
+    """Body of :meth:`Volume.plot`."""
     fixed, ranges, problem = _plane(vol)
     if problem:
         raise _NotDrawable(problem)
-    if wiggle is None:
-        wiggle = "line" if wiggle_every > 1 else "off"
     png, text, note, read = _drawer(vol).picture(
         fixed,
         ranges,
@@ -255,7 +220,7 @@ def plot(
         colormap=colormap,
         polarity=polarity,
         gain=gain,
-        wiggle=wiggle,
+        wiggle=_wiggle(wiggle, wiggle_every),
         wiggle_every=wiggle_every,
         density=density,
     )
@@ -347,26 +312,22 @@ def view(
     fixed, ranges, problem = _plane(vol)
     if problem and "two free dims" not in problem:
         raise _NotDrawable(problem)
-    if wiggle is None:
-        wiggle = "line" if wiggle_every > 1 else "off"
     ext = _viewer()
     src = vol._src
     live = _live(vol)
-    args = dict(src.open_args[1])
-    args["gain_convention"] = args.pop("gain")
     return ext.view(
         src.file.reader(),
         os.path.basename(src.file.path),
         fixed,
         ranges,
-        **args,
+        **src.view_args,
         depth=src.vertical == "depth",
         clip=_clip(vmin, vmax),
         live=None if live is None else live.tolist(),
         colormap=colormap,
         polarity=polarity,
         gain=gain,
-        wiggle=wiggle,
+        wiggle=_wiggle(wiggle, wiggle_every),
         wiggle_every=wiggle_every,
         renderer=renderer,
         title=title,

@@ -1,26 +1,16 @@
 //! Structural validation of a SEG-Y file (S-34).
 
 use crate::pio::FileExt;
-use std::fs::File as FsFile;
 use std::path::Path;
 
 use rayon::prelude::*;
 
 use crate::endian;
 use crate::error::{Error, Result};
-use crate::file::{Layout, OpenOptions, ReadAt};
+use crate::file::{Layout, OpenOptions};
 
-use super::binary::{BIN_BYTES, FIXED_LENGTH, INTERVAL, REV_MAJOR, TEXT_BYTES, TRACE_HEADER};
-use super::edit::structure;
-
-struct Whole<'f>(&'f FsFile);
-
-impl ReadAt for Whole<'_> {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.0.read_exact_at(buf, offset)?;
-        Ok(())
-    }
-}
+use super::binary::{BIN_BYTES, FIXED_LENGTH, REV_MAJOR, TEXT_BYTES};
+use super::edit::{structure, Positional};
 
 /// Check the structure of the file at `path` and return its layout.
 ///
@@ -38,7 +28,14 @@ pub fn validate(path: impl AsRef<Path>) -> Result<Layout> {
     let path = path.as_ref();
     let file = crate::file::open_file(path)?;
     let len = file.metadata().map_err(Error::path("open", path))?.len();
-    let parsed = match structure(Whole(&file), len, &OpenOptions::default()) {
+    let parsed = match structure(
+        Positional {
+            file: &file,
+            patch: None,
+        },
+        len,
+        &OpenOptions::default(),
+    ) {
         Ok(parsed) => parsed,
         Err(Error::Io(err)) => return Err(Error::Io(err)),
         Err(other) => {
@@ -53,8 +50,7 @@ pub fn validate(path: impl AsRef<Path>) -> Result<Layout> {
     let e = layout.source_endian;
     let mut problems = Vec::new();
 
-    let header_len = (1 + u64::from(layout.extra_trace_header_blocks)) * TRACE_HEADER as u64;
-    let stride = header_len + u64::from(layout.n_samples) * layout.sample_format.width() as u64;
+    let stride = layout.stride();
     let expected = layout.data_start + layout.n_traces * stride;
     if expected != len {
         problems.push(format!(
@@ -71,10 +67,7 @@ pub fn validate(path: impl AsRef<Path>) -> Result<Layout> {
     if layout.n_traces > 0 && layout.n_samples == 0 {
         problems.push("binary header sample count is 0".into());
     }
-    if layout.n_traces > 0
-        && layout.sample_interval_us == 0
-        && endian::u16_at(&bin, INTERVAL, e) == 0
-    {
+    if layout.n_traces > 0 && layout.sample_interval_us == 0 {
         problems.push("binary header sample interval is 0".into());
     }
     if bin[REV_MAJOR] > 2 {
@@ -91,8 +84,7 @@ pub fn validate(path: impl AsRef<Path>) -> Result<Layout> {
             .into_par_iter()
             .filter_map(|t| {
                 let mut word = [0u8; 2];
-                let at = layout.data_start + t * stride + 114;
-                match file.read_exact_at(&mut word, at) {
+                match file.read_exact_at(&mut word, layout.trace_offset(t) + 114) {
                     Ok(()) => {
                         let ns = endian::u16_at(&word, 0, e);
                         (ns != 0 && ns != ns16).then_some((t, ns))

@@ -42,6 +42,25 @@ impl Fnv {
     }
 }
 
+macro_rules! with_cols {
+    ($m:ident) => {
+        $m!(
+            inline: i32,
+            crossline: i32,
+            offset: i32,
+            scalco: i16,
+            cdp_x: i32,
+            cdp_y: i32,
+            source_x: i32,
+            source_y: i32,
+            group_x: i32,
+            group_y: i32,
+            trace_id: i16,
+            declared_ns: u32
+        )
+    };
+}
+
 /// The sidecar location and the identity of the file it describes.
 pub(crate) struct IndexCache {
     sidecar: PathBuf,
@@ -90,38 +109,14 @@ impl IndexCache {
             return None;
         }
         let mut at = HEAD;
-        let mut take = |width: usize| {
-            let part = &bytes[at..at + width * ntraces];
-            at += width * ntraces;
-            part
-        };
-        fn i32s(b: &[u8]) -> Vec<i32> {
-            b.chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-                .collect()
+        macro_rules! load_cols {
+            ($($field:ident: $ty:ty),*) => {
+                TraceCols {
+                    $($field: read_le_vec(&bytes, &mut at, ntraces, <$ty>::from_le_bytes),)*
+                }
+            };
         }
-        fn i16s(b: &[u8]) -> Vec<i16> {
-            b.chunks_exact(2)
-                .map(|c| i16::from_le_bytes(c.try_into().unwrap()))
-                .collect()
-        }
-        Some(TraceCols {
-            inline: i32s(take(4)),
-            crossline: i32s(take(4)),
-            offset: i32s(take(4)),
-            scalco: i16s(take(2)),
-            cdp_x: i32s(take(4)),
-            cdp_y: i32s(take(4)),
-            source_x: i32s(take(4)),
-            source_y: i32s(take(4)),
-            group_x: i32s(take(4)),
-            group_y: i32s(take(4)),
-            trace_id: i16s(take(2)),
-            declared_ns: take(4)
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect(),
-        })
+        Some(with_cols!(load_cols))
     }
 
     /// Write the sidecar through a temporary file and a rename, so a reader
@@ -130,30 +125,12 @@ impl IndexCache {
         let n = cols.inline.len();
         let mut out = self.head(fingerprint, n);
         out.reserve(n * PER_TRACE);
-        for col in [&cols.inline, &cols.crossline, &cols.offset] {
-            col.iter()
-                .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+        macro_rules! store_cols {
+            ($($field:ident: $ty:ty),*) => {
+                $(write_le_slice(&mut out, &cols.$field, <$ty>::to_le_bytes);)*
+            };
         }
-        cols.scalco
-            .iter()
-            .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
-        for col in [
-            &cols.cdp_x,
-            &cols.cdp_y,
-            &cols.source_x,
-            &cols.source_y,
-            &cols.group_x,
-            &cols.group_y,
-        ] {
-            col.iter()
-                .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
-        }
-        cols.trace_id
-            .iter()
-            .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
-        cols.declared_ns
-            .iter()
-            .for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+        with_cols!(store_cols);
         let Some(dir) = self.sidecar.parent() else {
             return;
         };
@@ -166,5 +143,24 @@ impl IndexCache {
         if written.is_err() {
             let _ = fs::remove_file(&tmp);
         }
+    }
+}
+
+fn read_le_vec<T, const N: usize>(
+    bytes: &[u8],
+    at: &mut usize,
+    n: usize,
+    from_le: fn([u8; N]) -> T,
+) -> Vec<T> {
+    let part = &bytes[*at..*at + N * n];
+    *at += N * n;
+    part.chunks_exact(N)
+        .map(|c| from_le(c.try_into().unwrap()))
+        .collect()
+}
+
+fn write_le_slice<T: Copy, const N: usize>(out: &mut Vec<u8>, col: &[T], to_le: fn(T) -> [u8; N]) {
+    for &v in col {
+        out.extend_from_slice(&to_le(v));
     }
 }

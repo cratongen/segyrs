@@ -15,14 +15,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from . import _segyrs
-from ._volume import _file_order
+from ._volume import _file_order, _flat_traces
 
 if TYPE_CHECKING:
     from ._volume import Volume
-
-
-def _flat(vol: Volume) -> np.ndarray:
-    return np.ascontiguousarray(vol._traces.reshape(-1), dtype=np.int64)
 
 
 def _whole_traces(vol: Volume, what: str) -> None:
@@ -85,7 +81,7 @@ def resort(
     return _segyrs.resort(
         vol._src.file,
         os.fspath(path),
-        [(k, desc[i]) for i, k in enumerate(keys)],
+        list(zip(keys, desc, strict=True)),
         strategy=strategy,
         sorting_code=sorting_code,
         tmp_dir=None if tmp_dir is None else os.fspath(tmp_dir),
@@ -99,18 +95,17 @@ def slice_horizon(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Body of :meth:`Volume.slice_horizon`."""
     tshape = vol._traces.shape
-    h = np.asarray(horizon, dtype=np.float64)
-    if h.shape != tshape:
-        h = np.broadcast_to(h, tshape)
+    h = np.broadcast_to(np.asarray(horizon, dtype=np.float64), tshape).reshape(-1)
     axis = vol._src.axis()
-    dt = float(vol._src.file.sample_interval_us)
-    pos = (h.reshape(-1) - float(axis[0])) / dt if len(axis) else h.reshape(-1)
+    pos = (h - float(axis[0])) / float(vol._src.file.sample_interval_us) if len(axis) else h
     index = np.full(pos.shape, np.iinfo(np.int64).min, dtype=np.int64)
     ok = np.isfinite(pos)
     index[ok] = np.rint(pos[ok]).astype(np.int64)
-    data, valid = _segyrs.slice_horizon(vol._src.file, _flat(vol), index, int(above), int(below))
-    width = data.shape[1]
-    return data.reshape(*tshape, width), valid.reshape(*tshape, width)
+    data, valid = _segyrs.slice_horizon(
+        vol._src.file, _flat_traces(vol), index, int(above), int(below)
+    )
+    shape = (*tshape, data.shape[1])
+    return data.reshape(shape), valid.reshape(shape)
 
 
 def to_regular(
@@ -123,7 +118,7 @@ def to_regular(
 ) -> Any:
     """Body of :meth:`Volume.to_regular`."""
     _whole_traces(vol, "to_regular")
-    traces = _flat(vol)
+    traces = _flat_traces(vol)
     if path is not None:
         cells, filled = _segyrs.to_regular_file(
             vol._src.file, os.fspath(path), traces, float(fill), budget=budget, sync=sync
@@ -203,13 +198,13 @@ def concat(
 def stats(vol: Volume) -> dict[str, float]:
     """Body of :meth:`Volume.stats`."""
     _whole_traces(vol, "stats")
-    return _segyrs.stats(vol._src.file, _flat(vol))
+    return _segyrs.stats(vol._src.file, _flat_traces(vol))
 
 
 def rms(vol: Volume) -> np.ndarray:
     """Body of :meth:`Volume.rms`."""
     _whole_traces(vol, "rms")
-    return _segyrs.rms(vol._src.file, _flat(vol)).reshape(vol._traces.shape)
+    return _segyrs.rms(vol._src.file, _flat_traces(vol)).reshape(vol._traces.shape)
 
 
 def clip(

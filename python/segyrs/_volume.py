@@ -71,21 +71,13 @@ _BINARY_FIELDS = (
 )
 
 
-def _pair_swap(raw: bytes) -> bytes:
-    a = np.frombuffer(raw, dtype=np.uint8)
-    return a.reshape(-1, 2)[:, ::-1].tobytes()
-
-
 def _word(raw: bytes, off: int, kind: str, endian: str) -> Any:
     """One header word in the file's byte order, as a Python number."""
-    width = int(kind[1:])
-    chunk = raw[off : off + width]
+    chunk = raw[off : off + int(kind[1:])]
     if endian == "pairwise":
         # Pairwise swap restores big-endian order. A 2-byte word is then little-endian.
-        chunk = _pair_swap(chunk)
-        order = ">"
-    else:
-        order = ">" if endian == "big" else "<"
+        chunk = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, 2)[:, ::-1].tobytes()
+    order = "<" if endian == "little" else ">"
     return np.frombuffer(chunk, dtype=order + kind)[0].item()
 
 
@@ -199,18 +191,7 @@ class _Source:
         self.fields = fields
         self.vertical = vertical
         g = file.geometry()
-        self.geometry = Geometry(
-            kind=g["kind"],
-            inline_byte=g["inline_byte"],
-            crossline_byte=g["crossline_byte"],
-            offset_byte=g["offset_byte"],
-            inlines=g["inlines"],
-            crosslines=g["crosslines"],
-            offsets=g["offsets"],
-            axes=tuple(g["axes"]),
-            missing_pairs=g["missing_pairs"],
-            source=g["source"],
-        )
+        self.geometry = Geometry(**{**g, "axes": tuple(g["axes"])})
         # An assumed grid defers the header scan to first use (and checks it then).
         self._scanned = None if g["source"] == "assumed" else file.scanned_columns()
         self.dead_trace = dead_trace
@@ -254,10 +235,15 @@ class _Source:
             self._scanned = self.file.scanned_columns()
         return self._scanned
 
-    def headers(self) -> dict[str, np.ndarray]:
+    def headers(self, flat: np.ndarray | None = None) -> dict[str, np.ndarray]:
         """Every header column, decoding each on first access (read-only arrays)."""
         cache = self.header_cache
-        return _fast.LazyHeaders(cache.names(), cache.get)
+        fetch = (
+            cache.get
+            if flat is None
+            else lambda names: {n: c[flat] for n, c in cache.get(names).items()}
+        )
+        return _fast.LazyHeaders(cache.names(), fetch)
 
     def axis(self) -> np.ndarray:
         """``delay + i * interval`` in microseconds, from trace 0 and the binary header."""
@@ -291,12 +277,10 @@ class _Source:
         if ext is not None:
             c["offset"] = ext
             c["offset_raw"] = s["offset"]
-        for name in _SCALCO:
-            c[name] = _scaled(h[name], h["scalco"])
-            c[name + "_raw"] = h[name]
-        for name in _SCALEL:
-            c[name] = _scaled(h[name], h["scalel"])
-            c[name + "_raw"] = h[name]
+        for names, scal in ((_SCALCO, h["scalco"]), (_SCALEL, h["scalel"])):
+            for name in names:
+                c[name] = _scaled(h[name], scal)
+                c[f"{name}_raw"] = h[name]
         c["trace_mask"] = self.trace_mask()
         delay = _scaled(h["delay"], h["time_scalar"]) * 1000.0
         if delay.size and np.any(delay != delay[0]):
@@ -323,6 +307,9 @@ class _Source:
             raise ValueError(f"dead_trace array must be bool with shape ({self.n},)")
         return ~mask
 
+    def _has_ext1(self) -> bool:
+        return self.file.revision not in ("0", "1") and self.file.extra_trace_header_blocks >= 1
+
     def extended_offset(self) -> np.ndarray | None:
         """Rev 2 trace header extension 1, bytes 129-136: float64 offset (S-19).
 
@@ -331,7 +318,7 @@ class _Source:
         """
         if self._ext_offset is False:
             col = None
-            if self.file.revision not in ("0", "1") and self.file.extra_trace_header_blocks:
+            if self._has_ext1():
                 col = self.file.header_columns([("offset_ext", 369, "float64")])["offset_ext"]
                 if not np.any(col != 0) or not np.all(np.isfinite(col)):
                     col = None
@@ -344,18 +331,25 @@ class _Source:
         if not any(np.any(p) for p in parts):
             return None
         year, day, hour, minute, second = parts
-        nanos = np.zeros(self.n, dtype=np.int64)
-        if self.file.revision not in ("0", "1") and self.file.extra_trace_header_blocks >= 1:
-            # Extension 1, bytes 141-144: nanoseconds to add to the second.
-            ext = self.file.header_columns([("ns_add", 240 + 141, "int32")])["ns_add"]
-            nanos = ext.astype(np.int64)
-        stamp = (year - 1970).astype("datetime64[Y]").astype("datetime64[ns]")
-        stamp = stamp + (np.maximum(day, 1) - 1).astype("timedelta64[D]")
-        stamp = stamp + hour.astype("timedelta64[h]") + minute.astype("timedelta64[m]")
-        stamp = stamp + second.astype("timedelta64[s]") + nanos.astype("timedelta64[ns]")
-        unset = (year == 0) & (day == 0) & (hour == 0) & (minute == 0) & (second == 0)
-        stamp[unset] = np.datetime64("NaT", "ns")
+        nanos = (
+            self.file.header_columns([("ns_add", 381, "int32")])["ns_add"].astype(np.int64)
+            if self._has_ext1()
+            else np.zeros(self.n, dtype=np.int64)
+        )
+        stamp = (
+            (year - 1970).astype("datetime64[Y]").astype("datetime64[ns]")
+            + (np.maximum(day, 1) - 1).astype("timedelta64[D]")
+            + hour.astype("timedelta64[h]")
+            + minute.astype("timedelta64[m]")
+            + second.astype("timedelta64[s]")
+            + nanos.astype("timedelta64[ns]")
+        )
+        stamp[(year | day | hour | minute | second) == 0] = np.datetime64("NaT", "ns")
         return stamp
+
+
+def _axis_labels(g: Geometry) -> dict[str, np.ndarray]:
+    return {"inline": g.inlines, "crossline": g.crosslines, "offset": g.offsets}
 
 
 def _check_dim_type(dim: str, geometry: Geometry) -> None:
@@ -366,23 +360,36 @@ def _check_dim_type(dim: str, geometry: Geometry) -> None:
         )
 
 
+def _bad_dim_error(vol: Volume, dim: str, *, trace_only: bool = False) -> Exception:
+    if dim in _LINE_DIMS or dim == "trace":
+        if trace_only:
+            return GeometryError(
+                f"{dim!r} is not a trace dim of this Volume (dims {vol.dims}); "
+                f"on the (trace, time) layout use sel({dim}=...)"
+            )
+        _check_dim_type(dim, vol.geometry)
+        return GeometryError(
+            f"{dim!r} is not a dimension of this Volume (dims {vol.dims});"
+            f" geometry kind is {vol.geometry.kind!r}"
+        )
+    noun = "trace dim" if trace_only else "dimension"
+    return ValueError(f"{dim!r} is not a {noun} (dims {vol.dims}){_fast.did_you_mean(dim, vol)}")
+
+
 def _label_positions(labels: np.ndarray, key: Any, method: str | None, dim: str) -> Any:
     """Labels to positions. Returns an int, a slice, or an int array."""
     if isinstance(key, slice):
         lo, hi, step = key.start, key.stop, key.step
         if step is not None and not isinstance(step, (int, np.integer)):
             raise TypeError(f"{dim}: a label slice step is an int count of positions")
-        mask = np.ones(len(labels), dtype=bool)
-        decreasing = len(labels) > 1 and bool(np.all(np.diff(labels) < 0))
-        if decreasing:
+        if len(labels) > 1 and bool(np.all(np.diff(labels) < 0)):
             lo, hi = hi, lo
+        mask = np.ones(len(labels), dtype=bool)
         if lo is not None:
             mask &= labels >= lo
         if hi is not None:
             mask &= labels <= hi
-        pos = np.flatnonzero(mask)
-        if step is not None:
-            pos = pos[::step]
+        pos = np.flatnonzero(mask)[::step]
         if len(pos) and (step is None or step > 0):
             stride = step or 1
             if len(pos) == 1 or np.all(np.diff(pos) == stride):
@@ -619,18 +626,13 @@ class Volume:
         >>> vol.sel(inline=2).coords["trace"]
         array([5, 6, 7, 8, 9])
         """
-        out: dict[str, np.ndarray] = {}
-        for dim in self._tdims:
-            out[dim] = self._labels[dim]
-        axis = self._src.axis()
-        out[self._src.vertical] = axis[self._vsel_index()]
-        for name, value in self._scalars.items():
-            out[name] = np.asarray(value)
+        out: dict[str, np.ndarray] = {dim: self._labels[dim] for dim in self._tdims}
+        out[self._src.vertical] = self._src.axis()[self._vsel_index()]
+        out.update({name: np.asarray(v) for name, v in self._scalars.items()})
         skip = set(self._tdims) | set(self._scalars)
         for name, full in self._src.trace_coords().items():
-            if name in skip:
-                continue
-            out[name] = full[self._traces]
+            if name not in skip:
+                out[name] = full[self._traces]
         if "trace" not in skip:
             out["trace"] = self._traces.copy()
         return out
@@ -654,13 +656,7 @@ class Volume:
         >>> vol.sel(inline=2).headers["inline"]
         array([2, 2, 2, 2, 2], dtype=int32)
         """
-        cache = self._src.header_cache
-        if self._root:
-            return _fast.LazyHeaders(cache.names(), cache.get)
-        flat = self._traces.reshape(-1)
-        return _fast.LazyHeaders(
-            cache.names(), lambda names: {n: c[flat] for n, c in cache.get(names).items()}
-        )
+        return self._src.headers(None if self._root else self._traces.reshape(-1))
 
     def header_table(self) -> np.ndarray:
         """The header columns packed into one numpy structured array.
@@ -687,8 +683,7 @@ class Volume:
         """
         cols = self.headers.copy()
         table = np.empty(
-            len(next(iter(cols.values()))) if cols else 0,
-            dtype=[(k, v.dtype) for k, v in cols.items()],
+            len(next(iter(cols.values()), ())), dtype=[(k, v.dtype) for k, v in cols.items()]
         )
         for k, v in cols.items():
             table[k] = v
@@ -831,16 +826,8 @@ class Volume:
                 if isinstance(vsel, int):
                     raise ValueError(f"{dim} was already selected to one sample")
                 vsel = _compose(vsel, _positions(key, len(vsel), dim))
-            elif dim in _LINE_DIMS or dim == "trace":
-                _check_dim_type(dim, self.geometry)
-                raise GeometryError(
-                    f"{dim!r} is not a dimension of this Volume (dims {self.dims});"
-                    f" geometry kind is {self.geometry.kind!r}"
-                )
             else:
-                raise ValueError(
-                    f"{dim!r} is not a dimension (dims {self.dims}){_fast.did_you_mean(dim, self)}"
-                )
+                raise _bad_dim_error(self, dim)
         return Volume._make(
             self._src, tuple(tdims), traces, labels, vsel, scalars, dict(self._attrs), root
         )
@@ -910,15 +897,8 @@ class Volume:
             elif "trace" in self._tdims and dim in _LINE_DIMS:
                 _check_dim_type(dim, self.geometry)
                 by_trace[dim] = key
-            elif dim in _LINE_DIMS:
-                raise GeometryError(
-                    f"{dim!r} is not a dimension of this Volume (dims {self.dims});"
-                    f" geometry kind is {self.geometry.kind!r}"
-                )
             else:
-                raise ValueError(
-                    f"{dim!r} is not a dimension (dims {self.dims}){_fast.did_you_mean(dim, self)}"
-                )
+                raise _bad_dim_error(self, dim)
         if positional:
             out = out.isel(positional)
         if by_trace:
@@ -1081,7 +1061,7 @@ class Volume:
         >>> section.shape, section.dtype
         ((5, 50), dtype('float32'))
         """
-        flat = np.ascontiguousarray(self._traces.reshape(-1), dtype=np.int64)
+        flat = _flat_traces(self)
         v = self._vsel
         if isinstance(v, int):
             lo, hi, local = v, v + 1, 0
@@ -1096,7 +1076,7 @@ class Volume:
         else:
             lo, hi = int(v.min()), int(v.max()) + 1
             local = v - lo
-        _interop.prefetch(self._src.file, flat)
+        _segyrs.prefetch(self._src.file, flat)
         block = self._src.file.read(flat, lo, hi)
         return block[:, local].reshape(self.shape)
 
@@ -1715,10 +1695,13 @@ class Volume:
             axis = self._src.axis()[self._vsel_index()]
             span = f"{axis[0]} .. {axis[-1]}" if len(axis) else "empty"
             lines.append(f"  {self._src.vertical:<10} {span} us")
-        for name, value in self._scalars.items():
-            lines.append(f"  {name:<10} {value} (selected)")
+        lines.extend(f"  {name:<10} {value} (selected)" for name, value in self._scalars.items())
         lines.append(f"  geometry   {self.geometry.kind}")
         return "\n".join(lines)
+
+
+def _flat_traces(vol: Volume) -> np.ndarray:
+    return np.ascontiguousarray(vol._traces.reshape(-1), dtype=np.int64)
 
 
 def _file_order(vol: Volume) -> np.ndarray:
@@ -1770,11 +1753,18 @@ def _compose(vsel: Any, key: Any) -> Any:
     return vsel[key]
 
 
-def _header_fields(file: _segyrs.File, header_map, inline_byte, crossline_byte, offset_byte):
-    fields = {name: (byte, dtype) for name, byte, dtype in file.standard_fields()}
+def _standard_fields(
+    inline_byte: int = 189, crossline_byte: int = 193, offset_byte: int = 37
+) -> dict[str, tuple[int, str]]:
+    fields = {name: (byte, dtype) for name, byte, dtype in _segyrs.File.standard_fields()}
     fields["inline"] = (inline_byte, "int32")
     fields["crossline"] = (crossline_byte, "int32")
     fields["offset"] = (offset_byte, "int32")
+    return fields
+
+
+def _header_fields(file: _segyrs.File, header_map, inline_byte, crossline_byte, offset_byte):
+    fields = _standard_fields(inline_byte, crossline_byte, offset_byte)
     limit = 240 * (1 + file.extra_trace_header_blocks)
     for name, spec in (header_map or {}).items():
         if not isinstance(name, str) or not name:
@@ -1926,33 +1916,25 @@ def open(
     )
     fields = _header_fields(file, header_map, inline_byte, crossline_byte, offset_byte)
     src = _Source(file, fields, dead_trace, "depth" if depth else "time")
-    src.open_args = (
-        os.fspath(path),
-        {
-            "sample_format": sample_format,
-            "endian": endian,
-            "gain": gain,
-            "inline_byte": inline_byte,
-            "crossline_byte": crossline_byte,
-            "offset_byte": offset_byte,
-            "scan": scan,
-        },
-    )
+    src.view_args = {
+        "sample_format": sample_format,
+        "endian": endian,
+        "gain_convention": gain,
+        "inline_byte": inline_byte,
+        "crossline_byte": crossline_byte,
+        "offset_byte": offset_byte,
+        "scan": scan,
+    }
     src.trace_mask()  # validate dead_trace now, not at the first coords access
-    g = src.geometry
-    n = src.n
+    g, n = src.geometry, src.n
     if g.is_grid:
-        line_labels = {"inline": g.inlines, "crossline": g.crosslines, "offset": g.offsets}
+        line_labels = _axis_labels(g)
         tdims = ("inline", "crossline", "offset") if "offset" in g.axes else ("inline", "crossline")
-        counts = [len(line_labels[a]) for a in g.axes]
-        traces = np.arange(n, dtype=np.int64).reshape(counts)
+        traces = np.arange(n, dtype=np.int64).reshape([len(line_labels[a]) for a in g.axes])
         traces = traces.transpose([g.axes.index(d) for d in tdims])
         labels = {d: line_labels[d] for d in tdims}
-        if "offset" in tdims:
-            ext = src.extended_offset()
-            if ext is not None:
-                first = traces[(0,) * (len(tdims) - 1)]
-                labels["offset"] = ext[first]
+        if "offset" in tdims and (ext := src.extended_offset()) is not None:
+            labels["offset"] = ext[traces[(0,) * (len(tdims) - 1)]]
     else:
         tdims = ("trace",)
         traces = np.arange(n, dtype=np.int64)

@@ -18,27 +18,22 @@ pub fn percentile_abs(values: &[f32], q: f64) -> Option<f32> {
     if mags.is_empty() {
         return None;
     }
-    let rank = ((q / 100.0) * mags.len() as f64).ceil() as usize;
-    let k = rank.clamp(1, mags.len()) - 1;
-    let (_, v, _) = mags.select_nth_unstable_by(k, f32::total_cmp);
-    Some(*v)
+    let k = (((q / 100.0) * mags.len() as f64).ceil() as usize).clamp(1, mags.len()) - 1;
+    Some(*mags.select_nth_unstable_by(k, f32::total_cmp).1)
 }
 
 /// A usable clip: positive and finite. Falls back to the largest magnitude,
 /// then to 1, so an all-zero view still draws.
 pub(crate) fn usable(clip: Option<f32>, values: &[f32]) -> f32 {
-    if let Some(c) = clip.filter(|c| c.is_finite() && *c > 0.0) {
-        return c;
-    }
-    let max = values
-        .iter()
-        .filter(|v| v.is_finite())
-        .fold(0f32, |m, v| m.max(v.abs()));
-    if max > 0.0 {
-        max
-    } else {
-        1.0
-    }
+    clip.filter(|c| c.is_finite() && *c > 0.0)
+        .or_else(|| {
+            let max = values
+                .iter()
+                .filter(|v| v.is_finite())
+                .fold(0f32, |m, v| m.max(v.abs()));
+            (max > 0.0).then_some(max)
+        })
+        .unwrap_or(1.0)
 }
 
 #[cfg(test)]

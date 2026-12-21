@@ -72,7 +72,7 @@ pub fn infer(
     crossline_byte: u16,
     offset_byte: u16,
 ) -> Geometry {
-    let base = Geometry {
+    let empty = || Geometry {
         kind: GeometryKind::Unstructured,
         inline_byte,
         crossline_byte,
@@ -86,94 +86,74 @@ pub fn infer(
     };
     let n = il.len();
     if n == 0 || (il.iter().all(|v| *v == 0) && xl.iter().all(|v| *v == 0)) {
-        return base;
+        return empty();
     }
+    let unsorted = |duplicate, inlines, crosslines, offsets| Geometry {
+        kind: GeometryKind::Unsorted,
+        inlines,
+        crosslines,
+        offsets,
+        duplicate,
+        ..empty()
+    };
     if let Some(key) = duplicate_key(il, xl, off) {
-        let mut g = base;
-        g.kind = GeometryKind::Unsorted;
-        g.duplicate = Some(key);
-        g.inlines = unique_in_order(il);
-        g.crosslines = unique_in_order(xl);
-        g.offsets = unique_in_order(off);
-        return g;
+        return unsorted(
+            Some(key),
+            unique_in_order(il),
+            unique_in_order(xl),
+            unique_in_order(off),
+        );
     }
     let uil = unique_in_order(il);
     let uxl = unique_in_order(xl);
     let uoff = unique_in_order(off);
-    let nil = uil.len();
-    let nxl = uxl.len();
-    let noff = uoff.len();
-    let n64 = n as u64;
+    let (nil, nxl, noff, n64) = (uil.len(), uxl.len(), uoff.len(), n as u64);
 
     if (nil as u64) * (nxl as u64) == n64 {
-        if let Some(order) = match_2d(il, xl, nil, nxl) {
-            return Geometry {
-                kind: kind_of(order.slow),
-                inline_byte,
-                crossline_byte,
-                offset_byte,
-                inlines: order.inlines,
-                crosslines: order.crosslines,
+        return match match_2d(il, xl, nil, nxl) {
+            Some((axes, inlines, crosslines)) => Geometry {
+                kind: kind_of(axes[0]),
+                inlines,
+                crosslines,
                 offsets: uoff,
-                axes: order.axes,
-                duplicate: None,
-                missing_pairs: Vec::new(),
-            };
-        }
-        let mut g = base;
-        g.kind = GeometryKind::Unsorted;
-        g.inlines = uil;
-        g.crosslines = uxl;
-        g.offsets = uoff;
-        return g;
+                axes,
+                ..empty()
+            },
+            None => unsorted(None, uil, uxl, uoff),
+        };
     }
 
     let cells3 = (nil as u64)
         .saturating_mul(nxl as u64)
         .saturating_mul(noff as u64);
     if noff > 1 && cells3 == n64 {
-        if let Some(order) = match_3d(il, xl, off) {
-            return Geometry {
-                kind: kind_of(order.axes[0]),
-                inline_byte,
-                crossline_byte,
-                offset_byte,
-                inlines: order.inlines,
-                crosslines: order.crosslines,
-                offsets: order.offsets,
-                axes: order.axes,
-                duplicate: None,
-                missing_pairs: Vec::new(),
-            };
-        }
-        let mut g = base;
-        g.kind = GeometryKind::Unsorted;
-        g.inlines = uil;
-        g.crosslines = uxl;
-        g.offsets = uoff;
-        return g;
+        return match match_3d(il, xl, off) {
+            Some((axes, [inlines, crosslines, offsets])) => Geometry {
+                kind: kind_of(axes[0]),
+                inlines,
+                crosslines,
+                offsets,
+                axes,
+                ..empty()
+            },
+            None => unsorted(None, uil, uxl, uoff),
+        };
     }
 
     let cells2 = (nil as u64).saturating_mul(nxl as u64);
-    if cells2 > n64 && cells2 <= n64.saturating_mul(2) {
-        let mut g = base;
-        g.kind = GeometryKind::Sparse;
-        g.missing_pairs = absent_pairs(il, xl, &uil, &uxl);
-        g.inlines = uil;
-        g.crosslines = uxl;
-        g.offsets = uoff;
-        return g;
+    let sparse = (cells2 > n64 && cells2 <= n64.saturating_mul(2))
+        || (noff > 1 && cells3 > n64 && cells3 <= n64.saturating_mul(2));
+    if sparse {
+        return Geometry {
+            kind: GeometryKind::Sparse,
+            missing_pairs: absent_pairs(il, xl, &uil, &uxl),
+            inlines: uil,
+            crosslines: uxl,
+            offsets: uoff,
+            ..empty()
+        };
     }
-    if noff > 1 && cells3 > n64 && cells3 <= n64.saturating_mul(2) {
-        let mut g = base.clone();
-        g.kind = GeometryKind::Sparse;
-        g.missing_pairs = absent_pairs(il, xl, &uil, &uxl);
-        g.inlines = uil;
-        g.crosslines = uxl;
-        g.offsets = uoff;
-        return g;
-    }
-    base
+    empty()
 }
 
 /// `(min, max)` of a line axis whose dense box would be absurd for this trace count.
@@ -183,22 +163,20 @@ pub fn absurd_box(il: &[i32], xl: &[i32]) -> Option<(i64, i64)> {
     if il.is_empty() || xl.is_empty() {
         return None;
     }
-    let min_il = i64::from(*il.iter().min().unwrap());
-    let max_il = i64::from(*il.iter().max().unwrap());
-    let min_xl = i64::from(*xl.iter().min().unwrap());
-    let max_xl = i64::from(*xl.iter().max().unwrap());
-    let span_il = (max_il - min_il).saturating_add(1).max(0) as u128;
-    let span_xl = (max_xl - min_xl).saturating_add(1).max(0) as u128;
+    let bounds = |v: &[i32]| {
+        (
+            i64::from(*v.iter().min().unwrap()),
+            i64::from(*v.iter().max().unwrap()),
+        )
+    };
+    let span = |(lo, hi): (i64, i64)| (hi - lo).saturating_add(1).max(0) as u128;
+    let (bil, bxl) = (bounds(il), bounds(xl));
+    let (span_il, span_xl) = (span(bil), span(bxl));
     let cells = span_il.saturating_mul(span_xl);
-    let n = il.len() as u128;
-    let dwarfs = cells > n.saturating_mul(8) && cells > 1_048_576;
-    if !dwarfs {
-        return None;
-    }
-    if span_il >= span_xl {
-        Some((min_il, max_il))
+    if cells > (il.len() as u128).saturating_mul(8) && cells > 1_048_576 {
+        Some(if span_il >= span_xl { bil } else { bxl })
     } else {
-        Some((min_xl, max_xl))
+        None
     }
 }
 
@@ -239,15 +217,12 @@ fn kind_of(slow: Axis) -> GeometryKind {
 }
 
 fn duplicate_key(il: &[i32], xl: &[i32], off: &[i32]) -> Option<(i32, i32, i32)> {
-    use std::collections::HashSet;
-    let mut seen = HashSet::new();
-    for i in 0..il.len() {
-        let key = (il[i], xl[i], off[i]);
-        if !seen.insert(key) {
-            return Some(key);
-        }
-    }
-    None
+    let mut seen = std::collections::HashSet::new();
+    il.iter()
+        .zip(xl)
+        .zip(off)
+        .map(|((&i, &x), &o)| (i, x, o))
+        .find(|&key| !seen.insert(key))
 }
 
 fn unique_in_order(values: &[i32]) -> Vec<i32> {
@@ -255,53 +230,41 @@ fn unique_in_order(values: &[i32]) -> Vec<i32> {
     values.iter().copied().filter(|v| seen.insert(*v)).collect()
 }
 
-struct Order2 {
-    slow: Axis,
-    axes: Vec<Axis>,
-    inlines: Vec<i32>,
-    crosslines: Vec<i32>,
-}
-
-fn match_2d(il: &[i32], xl: &[i32], nil: usize, nxl: usize) -> Option<Order2> {
+fn match_2d(
+    il: &[i32],
+    xl: &[i32],
+    nil: usize,
+    nxl: usize,
+) -> Option<(Vec<Axis>, Vec<i32>, Vec<i32>)> {
     if try_2d(il, xl, nil, nxl) {
-        return Some(Order2 {
-            slow: Axis::Inline,
-            axes: vec![Axis::Inline, Axis::Crossline],
-            inlines: take_every(il, nxl),
-            crosslines: xl[..nxl].to_vec(),
-        });
+        return Some((
+            vec![Axis::Inline, Axis::Crossline],
+            take_every(il, nxl),
+            xl[..nxl].to_vec(),
+        ));
     }
     if try_2d(xl, il, nxl, nil) {
-        return Some(Order2 {
-            slow: Axis::Crossline,
-            axes: vec![Axis::Crossline, Axis::Inline],
-            inlines: il[..nil].to_vec(),
-            crosslines: take_every(xl, nil),
-        });
+        return Some((
+            vec![Axis::Crossline, Axis::Inline],
+            il[..nil].to_vec(),
+            take_every(xl, nil),
+        ));
     }
     None
 }
 
 /// `slow` is constant for `nfast` traces, then steps. `fast` repeats the first run.
 fn try_2d(slow: &[i32], fast: &[i32], nslow: usize, nfast: usize) -> bool {
-    if nslow == 0 || nfast == 0 || slow.len() != nslow * nfast {
+    if nslow == 0 || nfast == 0 || slow.len() != nslow * nfast || !all_unique(&fast[..nfast]) {
         return false;
     }
     let fast_pat = &fast[..nfast];
-    if !all_unique(fast_pat) {
-        return false;
-    }
     let mut slow_pat = Vec::with_capacity(nslow);
-    for s in 0..nslow {
-        let base = s * nfast;
-        let s0 = slow[base];
-        if slow[base..base + nfast].iter().any(|v| *v != s0) {
+    for (sc, fc) in slow.chunks_exact(nfast).zip(fast.chunks_exact(nfast)) {
+        if fc != fast_pat || sc.iter().any(|&v| v != sc[0]) {
             return false;
         }
-        if &fast[base..base + nfast] != fast_pat {
-            return false;
-        }
-        slow_pat.push(s0);
+        slow_pat.push(sc[0]);
     }
     all_unique(&slow_pat)
 }
@@ -310,14 +273,7 @@ fn take_every(values: &[i32], step: usize) -> Vec<i32> {
     values.iter().step_by(step).copied().collect()
 }
 
-struct Order3 {
-    axes: Vec<Axis>,
-    inlines: Vec<i32>,
-    crosslines: Vec<i32>,
-    offsets: Vec<i32>,
-}
-
-fn match_3d(il: &[i32], xl: &[i32], off: &[i32]) -> Option<Order3> {
+fn match_3d(il: &[i32], xl: &[i32], off: &[i32]) -> Option<(Vec<Axis>, [Vec<i32>; 3])> {
     const PERMS: [[Axis; 3]; 6] = [
         [Axis::Inline, Axis::Crossline, Axis::Offset],
         [Axis::Inline, Axis::Offset, Axis::Crossline],
@@ -329,47 +285,26 @@ fn match_3d(il: &[i32], xl: &[i32], off: &[i32]) -> Option<Order3> {
     let cols = [il, xl, off];
     let n = il.len();
     for perm in PERMS {
-        let counts = perm.map(|axis| unique_in_order(col(cols, axis)).len());
+        let counts = perm.map(|axis| unique_in_order(cols[slot(axis)]).len());
         if counts[0] * counts[1] * counts[2] != n {
             continue;
         }
         if let Some(pats) = try_3d(cols, perm, counts) {
-            return Some(Order3 {
-                axes: perm.to_vec(),
-                inlines: pats[0].clone(),
-                crosslines: pats[1].clone(),
-                offsets: pats[2].clone(),
-            });
+            return Some((perm.to_vec(), pats));
         }
     }
     None
 }
 
-fn col(cols: [&[i32]; 3], axis: Axis) -> &[i32] {
-    match axis {
-        Axis::Inline => cols[0],
-        Axis::Crossline => cols[1],
-        Axis::Offset => cols[2],
-    }
-}
-
 fn try_3d(cols: [&[i32]; 3], perm: [Axis; 3], counts: [usize; 3]) -> Option<[Vec<i32>; 3]> {
-    let (ns, nm, nf) = (counts[0], counts[1], counts[2]);
+    let [ns, nm, nf] = counts;
     if ns == 0 || nm == 0 || nf == 0 {
         return None;
     }
-    let slow = col(cols, perm[0]);
-    let mid = col(cols, perm[1]);
-    let fast = col(cols, perm[2]);
+    let [slow, mid, fast] = perm.map(|a| cols[slot(a)]);
     let fast_pat = fast[..nf].to_vec();
-    let mut mid_pat = Vec::with_capacity(nm);
-    for m in 0..nm {
-        mid_pat.push(mid[m * nf]);
-    }
-    let mut slow_pat = Vec::with_capacity(ns);
-    for s in 0..ns {
-        slow_pat.push(slow[s * nm * nf]);
-    }
+    let mid_pat = take_every(&mid[..nm * nf], nf);
+    let slow_pat = take_every(slow, nm * nf);
     if !all_unique(&slow_pat) || !all_unique(&mid_pat) || !all_unique(&fast_pat) {
         return None;
     }
@@ -383,17 +318,11 @@ fn try_3d(cols: [&[i32]; 3], perm: [Axis; 3], counts: [usize; 3]) -> Option<[Vec
             }
         }
     }
-    let mut inline = Vec::new();
-    let mut cross = Vec::new();
-    let mut offset = Vec::new();
-    for (axis, pat) in perm.iter().zip([&slow_pat, &mid_pat, &fast_pat]) {
-        match axis {
-            Axis::Inline => inline.clone_from(pat),
-            Axis::Crossline => cross.clone_from(pat),
-            Axis::Offset => offset.clone_from(pat),
-        }
+    let mut out: [Vec<i32>; 3] = Default::default();
+    for (axis, pat) in perm.into_iter().zip([slow_pat, mid_pat, fast_pat]) {
+        out[slot(axis)] = pat;
     }
-    Some([inline, cross, offset])
+    Some(out)
 }
 
 fn all_unique(values: &[i32]) -> bool {

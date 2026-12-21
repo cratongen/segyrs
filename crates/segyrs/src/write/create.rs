@@ -119,14 +119,8 @@ impl<'a, R: ReadAt> NewFile<'a, R> {
     /// samples. Change fields to select traces, crop samples, or add overlays.
     pub fn from_file(file: &'a File<R>) -> Result<Self> {
         let layout = file.layout();
-        let mut text = vec![0u8; layout.data_start as usize - BIN_BYTES];
-        file.reader().read_at(0, &mut text[..TEXT_BYTES])?;
-        if text.len() > TEXT_BYTES {
-            file.reader()
-                .read_at((TEXT_BYTES + BIN_BYTES) as u64, &mut text[TEXT_BYTES..])?;
-        }
         Ok(Self {
-            text,
+            text: file.raw_textual_bytes()?,
             binary_header: Some(file.binary_header_bytes().to_vec()),
             n_traces: layout.n_traces,
             n_samples: layout.n_samples,
@@ -158,7 +152,6 @@ pub fn create<R: ReadAt>(
     // Copying from a source reads most of it in order.
     let _ra = plan
         .src
-        .as_ref()
         .map(|s| s.file.readahead_for(spec.n_traces as usize));
     let total = plan.total_len();
     publish(path.as_ref(), total, options.sync, |file| plan.write(file))?;
@@ -194,46 +187,38 @@ struct Plan<'s, 'a, R: ReadAt> {
     stride: usize,
     head: Vec<u8>,
     words: Vec<(usize, usize)>,
-    src: Option<SourcePlan<'s, R>>,
-}
-
-struct SourcePlan<'s, R: ReadAt> {
-    file: &'s File<R>,
-    traces: Option<&'s [u64]>,
-    first: u32,
-    ns: u32,
-    interval: u32,
-    format: SampleFormat,
-    endian: Endian,
-    gain: Option<Gain>,
-    stride: u64,
-    data_start: u64,
+    src: Option<&'s Source<'a, R>>,
 }
 
 fn spec_err(msg: impl Into<String>) -> Error {
     Error::Spec(msg.into())
 }
 
+pub(super) fn check_overlay(o: &Overlay<'_>, header_len: usize, n_traces: u64) -> Result<()> {
+    let f = &o.field;
+    if f.byte == 0 || usize::from(f.byte - 1) + f.dtype.width() > header_len {
+        return Err(spec_err(format!(
+            "header field {} is outside the {header_len}-byte trace header",
+            field_label(f)
+        )));
+    }
+    if let Some(n) = o.values.count() {
+        if n as u64 != n_traces {
+            return Err(spec_err(format!(
+                "header field {} has {n} values for {n_traces} traces",
+                field_label(f),
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
     fn new(spec: &'s NewFile<'a, R>, options: &WriteOptions) -> Result<Self> {
-        let src = spec.source.as_ref().map(|s| {
-            let layout = s.file.layout();
-            SourcePlan {
-                file: s.file,
-                traces: s.traces,
-                first: s.first_sample,
-                ns: layout.n_samples,
-                interval: layout.sample_interval_us,
-                format: layout.sample_format,
-                endian: layout.source_endian,
-                gain: s.file.gain(),
-                stride: s.file.stride(),
-                data_start: layout.data_start,
-            }
-        });
-        let format = match (options.sample_format, &src) {
+        let src = spec.source.as_ref();
+        let format = match (options.sample_format, src) {
             (Some(f), _) => f,
-            (None, Some(s)) => s.format,
+            (None, Some(s)) => s.file.format(),
             (None, None) => {
                 return Err(spec_err(
                     "sample_format is required for a file with no source",
@@ -242,22 +227,25 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
         };
         let endian = options
             .endian
-            .or(src.as_ref().map(|s| s.endian))
+            .or(src.map(|s| s.file.endian()))
             .unwrap_or(Endian::Big);
-        let gain = options.gain.or(src.as_ref().and_then(|s| s.gain));
+        let gain = options.gain.or(src.and_then(|s| s.file.gain()));
         if format == SampleFormat::FixedGain && gain.is_none() && spec.samples.is_some() {
             return Err(Error::Format4NeedsGain);
         }
         let ns = spec.n_samples;
         let interval = spec.sample_interval_us;
         let extra = spec.extra_trace_header_blocks;
-        if interval == 0 && spec.n_traces > 0 && src.as_ref().is_none_or(|s| s.interval != 0) {
+        if interval == 0
+            && spec.n_traces > 0
+            && src.is_none_or(|s| s.file.layout().sample_interval_us != 0)
+        {
             return Err(spec_err(
                 "sample_interval_us is 0; a file with traces needs a nonzero sample interval",
             ));
         }
-        let base_endian = src.as_ref().map(|s| s.endian).unwrap_or(endian);
-        let stated = stated(spec, src.as_ref(), base_endian);
+        let base_endian = src.map(|s| s.file.endian()).unwrap_or(endian);
+        let stated = stated(spec, src, base_endian);
         let needs_rev2 = endian != Endian::Big || ns > 65535 || interval > 65535 || extra > 0;
         let revision = match (options.revision, &stated) {
             (Some(r), _) => r,
@@ -292,11 +280,9 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
         // Traces and samples.
         let header_len = (1 + usize::from(extra)) * TRACE_HEADER;
         let stride = header_len + ns as usize * format.width();
-        if let Some(s) = &src {
-            let available = s
-                .traces
-                .map(|t| t.len() as u64)
-                .unwrap_or(s.file.layout().n_traces);
+        if let Some(s) = src {
+            let sl = s.file.layout();
+            let available = s.traces.map(|t| t.len() as u64).unwrap_or(sl.n_traces);
             if available != spec.n_traces {
                 return Err(spec_err(format!(
                     "n_traces is {} but the source selection has {available}",
@@ -304,26 +290,30 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
                 )));
             }
             if let Some(traces) = s.traces {
-                let n = s.file.layout().n_traces;
-                if let Some(bad) = traces.iter().find(|&&t| t >= n) {
-                    return Err(spec_err(format!("source trace {bad} is outside 0..{n}")));
+                if let Some(bad) = traces.iter().find(|&&t| t >= sl.n_traces) {
+                    return Err(spec_err(format!(
+                        "source trace {bad} is outside 0..{}",
+                        sl.n_traces
+                    )));
                 }
                 s.file.verify_traces(traces)?;
             }
-            if spec.samples.is_none() && u64::from(s.first) + u64::from(ns) > u64::from(s.ns) {
+            if spec.samples.is_none()
+                && u64::from(s.first_sample) + u64::from(ns) > u64::from(sl.n_samples)
+            {
                 return Err(spec_err(format!(
                     "sample window {}..{} is outside the source's {} samples",
-                    s.first,
-                    u64::from(s.first) + u64::from(ns),
-                    s.ns
+                    s.first_sample,
+                    u64::from(s.first_sample) + u64::from(ns),
+                    sl.n_samples
                 )));
             }
-            if extra != s.file.layout().extra_trace_header_blocks {
+            if extra != sl.extra_trace_header_blocks {
                 return Err(spec_err(
                     "a copy keeps the source's extra trace-header blocks",
                 ));
             }
-            if extra > 0 && endian != s.endian {
+            if extra > 0 && endian != sl.source_endian {
                 return Err(spec_err(
                     "changing the byte order of extra trace-header blocks is not supported: their layout is not known",
                 ));
@@ -335,22 +325,7 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
             check_sample_len(data.len() as u64, spec.n_traces, ns)?;
         }
         for overlay in &spec.overlays {
-            let f = &overlay.field;
-            if f.byte == 0 || usize::from(f.byte - 1) + f.dtype.width() > header_len {
-                return Err(spec_err(format!(
-                    "header field {} is outside the {header_len}-byte trace header",
-                    field_label(f)
-                )));
-            }
-            if let Some(n) = overlay.values.count() {
-                if n as u64 != spec.n_traces {
-                    return Err(spec_err(format!(
-                        "header field {} has {n} values for {} traces",
-                        field_label(f),
-                        spec.n_traces
-                    )));
-                }
-            }
+            check_overlay(overlay, header_len, spec.n_traces)?;
         }
 
         // Binary header.
@@ -375,23 +350,23 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
         });
         let data_start = (TEXT_BYTES + BIN_BYTES + n_ext * TEXT_BYTES) as u64;
         if fresh || endian::u16_at(&bin, FORMAT, endian) != format.code() {
-            put_u16(&mut bin, FORMAT, format.code(), endian);
+            endian::put_u16(&mut bin, FORMAT, format.code(), endian);
         }
         if fresh || st.ns != ns {
-            put_u16(&mut bin, NS, u16::try_from(ns).unwrap_or(0), endian);
+            endian::put_u16(&mut bin, NS, u16::try_from(ns).unwrap_or(0), endian);
             if rev2 && (ns > 65535 || endian::u32_at(&bin, EXT_NS, endian) != 0) {
-                put_u32(&mut bin, EXT_NS, ns, endian);
+                endian::put_u32(&mut bin, EXT_NS, ns, endian);
             }
         }
         if fresh || st.interval != interval {
-            put_u16(
+            endian::put_u16(
                 &mut bin,
                 INTERVAL,
                 u16::try_from(interval).unwrap_or(0),
                 endian,
             );
             if rev2 && (interval > 65535 || bin[EXT_INTERVAL..EXT_INTERVAL + 8] != [0; 8]) {
-                put_f64(&mut bin, EXT_INTERVAL, f64::from(interval), endian);
+                endian::put_f64(&mut bin, EXT_INTERVAL, f64::from(interval), endian);
             }
         }
         if fresh || st.revision != revision {
@@ -400,26 +375,26 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
             bin[REV_MINOR] = minor;
         }
         if fresh && revision != Revision::Rev0 {
-            put_u16(&mut bin, FIXED_LENGTH, 1, endian);
+            endian::put_u16(&mut bin, FIXED_LENGTH, 1, endian);
         }
         if fresh || st.ext_text != Some(n_ext as u16) {
-            put_i16(&mut bin, EXT_TEXT, n_ext16, endian);
+            endian::put_i16(&mut bin, EXT_TEXT, n_ext16, endian);
         }
         if (fresh && extra > 0) || (!fresh && st.extra_blocks != extra) {
-            put_u32(&mut bin, EXTRA_HEADERS, u32::from(extra), endian);
+            endian::put_u32(&mut bin, EXTRA_HEADERS, u32::from(extra), endian);
         }
-        let signed = binary_signature(&bin).is_some();
+        let signed = endian::signature_in(&bin, SIGNATURE).is_some();
         if rev2 && (fresh || (!signed && endian != base_endian)) {
             put_signature(&mut bin, endian);
         }
         if rev2 && !fresh {
             let stored = endian::u64_at(&bin, N_TRACES, endian);
             if stored != 0 && stored != spec.n_traces {
-                put_u64(&mut bin, N_TRACES, spec.n_traces, endian);
+                endian::put_u64(&mut bin, N_TRACES, spec.n_traces, endian);
             }
             let stored = endian::u64_at(&bin, FIRST_TRACE, endian);
             if stored != 0 && stored != data_start {
-                put_u64(&mut bin, FIRST_TRACE, data_start, endian);
+                endian::put_u64(&mut bin, FIRST_TRACE, data_start, endian);
             }
         }
 
@@ -428,7 +403,7 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
         head.extend_from_slice(&bin);
         head.extend_from_slice(&text[TEXT_BYTES..]);
 
-        let words = if src.as_ref().is_some_and(|s| s.endian != endian) {
+        let words = if src.is_some_and(|s| s.file.endian() != endian) {
             standard_words()
         } else {
             Vec::new()
@@ -501,26 +476,28 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
     fn fill(&self, t: u64, out: &mut [u8]) -> Result<()> {
         let (header, samples) = out.split_at_mut(self.header_len);
         let ns = self.spec.n_samples;
-        match &self.src {
+        match self.src {
             Some(s) => {
+                let sl = s.file.layout();
                 let st = s.traces.map(|tr| tr[t as usize]).unwrap_or(t);
-                let off = s.data_start + st * s.stride;
-                s.file.reader().read_at(off, header)?;
+                s.file.reader().read_at(sl.trace_offset(st), header)?;
                 binary::reorder_trace_header(
                     &mut header[..TRACE_HEADER],
                     &self.words,
-                    s.endian,
+                    sl.source_endian,
                     self.endian,
                 );
                 // Structural words that agreed with the source follow the new values.
-                if ns != s.ns && endian::u16_at(header, 114, self.endian) == s.ns as u16 {
-                    put_u16(header, 114, u16::try_from(ns).unwrap_or(0), self.endian);
+                if ns != sl.n_samples
+                    && endian::u16_at(header, 114, self.endian) == sl.n_samples as u16
+                {
+                    endian::put_u16(header, 114, u16::try_from(ns).unwrap_or(0), self.endian);
                 }
                 let interval = self.spec.sample_interval_us;
-                if interval != s.interval
-                    && endian::u16_at(header, 116, self.endian) == s.interval as u16
+                if interval != sl.sample_interval_us
+                    && endian::u16_at(header, 116, self.endian) == sl.sample_interval_us as u16
                 {
-                    put_u16(
+                    endian::put_u16(
                         header,
                         116,
                         u16::try_from(interval).unwrap_or(0),
@@ -533,15 +510,15 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
             }
             None => {
                 header.fill(0);
-                put_u16(header, 114, u16::try_from(ns).unwrap_or(0), self.endian);
-                put_u16(
+                endian::put_u16(header, 114, u16::try_from(ns).unwrap_or(0), self.endian);
+                endian::put_u16(
                     header,
                     116,
                     u16::try_from(self.spec.sample_interval_us).unwrap_or(0),
                     self.endian,
                 );
                 if ns > 65535 && self.header_len > TRACE_HEADER {
-                    put_u32(header, TRACE_HEADER + 136, ns, self.endian);
+                    endian::put_u32(header, TRACE_HEADER + 136, ns, self.endian);
                 }
             }
         }
@@ -571,45 +548,47 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
         Ok(())
     }
 
-    fn copy_samples(&self, s: &SourcePlan<'_, R>, st: u64, out: &mut [u8], t: u64) -> Result<()> {
+    fn copy_samples(&self, s: &Source<'_, R>, st: u64, out: &mut [u8], t: u64) -> Result<()> {
         let ns = self.spec.n_samples as usize;
         if ns == 0 {
             return Ok(());
         }
-        let width = s.format.width();
-        let base = s.data_start + st * s.stride + self.header_len as u64;
-        let window = s.first as usize..s.first as usize + ns;
-        let full = window.start == 0 && window.end == s.ns as usize;
-        let pair_odd = width % 2 == 1 && (s.endian == Endian::Pair || self.endian == Endian::Pair);
-        if s.format == self.format && (full || !pair_odd) {
+        let sl = s.file.layout();
+        let width = sl.sample_format.width();
+        let base = sl.trace_offset(st) + self.header_len as u64;
+        let window = s.first_sample as usize..s.first_sample as usize + ns;
+        let full = window.start == 0 && window.end == sl.n_samples as usize;
+        let pair_odd =
+            width % 2 == 1 && (sl.source_endian == Endian::Pair || self.endian == Endian::Pair);
+        if sl.sample_format == self.format && (full || !pair_odd) {
             // Same format: raw bytes, reordered word by word if the byte order changes.
             s.file
                 .reader()
                 .read_at(base + (window.start * width) as u64, out)?;
-            if s.endian != self.endian {
-                reorder_samples(out, width, s.endian);
+            if sl.source_endian != self.endian {
+                reorder_samples(out, width, sl.source_endian);
                 reorder_samples(out, width, self.endian);
             }
             return Ok(());
         }
-        let mut raw = vec![0u8; s.ns as usize * width];
+        let mut raw = vec![0u8; sl.n_samples as usize * width];
         s.file.reader().read_at(base, &mut raw)?;
-        if s.format == self.format {
+        if sl.sample_format == self.format {
             // Pairwise with an odd width: the swap runs over the whole trace.
-            reorder_samples(&mut raw, width, s.endian);
+            reorder_samples(&mut raw, width, sl.source_endian);
             let piece = &mut raw[window.start * width..window.end * width];
             reorder_samples(piece, width, self.endian);
             out.copy_from_slice(piece);
             return Ok(());
         }
-        let mut decoded = sample::empty_samples(s.format, s.ns as usize);
+        let mut decoded = sample::empty_samples(sl.sample_format, sl.n_samples as usize);
         sample::decode_trace(
             &raw,
-            s.format,
-            s.endian,
-            s.gain,
+            sl.sample_format,
+            sl.source_endian,
+            s.file.gain(),
             0,
-            s.ns as usize,
+            sl.n_samples as usize,
             &mut decoded,
         );
         let data = SampleData::from(&decoded).slice(window.start, window.end);
@@ -620,14 +599,14 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
 
 fn stated<R: ReadAt>(
     spec: &NewFile<'_, R>,
-    src: Option<&SourcePlan<'_, R>>,
+    src: Option<&Source<'_, R>>,
     base_endian: Endian,
 ) -> Option<Stated> {
     if let Some(s) = src {
         let layout = s.file.layout();
         return Some(Stated {
-            ns: s.ns,
-            interval: s.interval,
+            ns: layout.n_samples,
+            interval: layout.sample_interval_us,
             ext_text: Some(layout.extended_textual_blocks),
             extra_blocks: layout.extra_trace_header_blocks,
             revision: layout.revision,
@@ -687,20 +666,6 @@ pub(crate) fn check_sample_len(len: u64, n_traces: u64, ns: u32) -> Result<()> {
 /// filling, one queued, one writing), so the pipeline holds at most 3/64 of
 /// the memory available when the write starts, and never less than one trace.
 fn chunk_traces(stride: u64) -> u64 {
-    let budget = available_memory() / 64;
+    let budget = crate::ops::available_ram().unwrap_or(1 << 30) / 64;
     (budget / stride.max(1)).max(1)
-}
-
-/// `MemAvailable` from `/proc/meminfo`, or 1 GiB when it cannot be read.
-pub(crate) fn available_memory() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find(|l| l.starts_with("MemAvailable:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|kb| kb.parse::<u64>().ok())
-        })
-        .map(|kb| kb * 1024)
-        .unwrap_or(1 << 30)
 }

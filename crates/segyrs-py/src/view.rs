@@ -10,17 +10,17 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use segyrs_draw::{picture, resolve_plane, style_from_names, PlaneSpec, Source};
+use segyrs_draw::{error_kind, picture, resolve_plane, style_from_names, PlaneSpec, Source};
 
 use crate::{interop, to_py, File, SegyrsError, UnsortedCoordinate};
 
 fn draw_err(err: segyrs_draw::Error) -> PyErr {
-    match err {
-        segyrs_draw::Error::Core(e) => to_py(e),
-        e @ segyrs_draw::Error::UnsortedCoordinate { .. } => {
-            UnsortedCoordinate::new_err(e.to_string())
-        }
-        e => SegyrsError::new_err(e.to_string()),
+    if let segyrs_draw::Error::Core(e) = err {
+        return to_py(e);
+    }
+    match error_kind(&err) {
+        ("UnsortedCoordinate", msg) => UnsortedCoordinate::new_err(msg),
+        (_, msg) => SegyrsError::new_err(msg),
     }
 }
 

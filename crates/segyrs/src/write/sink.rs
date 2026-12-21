@@ -7,16 +7,15 @@
 //! fails never calls `finish`, and dropping the sink removes the temp file.
 
 use crate::pio::FileExt;
-use std::fs::{self, File as FsFile, OpenOptions};
+use std::fs::File as FsFile;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::endian::Endian;
+use crate::endian::{self, Endian};
 use crate::error::{Error, Result};
 use crate::ops::{OutputSpec, TraceSink};
 
-use super::encode::pair_swap;
-use super::publish::{parent_dir, preallocate, sync_dir, temp_path, TempGuard};
+use super::publish::{preallocate, TempFile};
 
 /// Writes a [`TraceSink`] stream to a new SEG-Y file, published atomically.
 ///
@@ -34,7 +33,7 @@ pub struct FileSink {
 
 struct Open {
     out: BufWriter<FsFile>,
-    guard: TempGuard,
+    tmp: TempFile,
     endian: Endian,
     rev2_count: bool,
     trace_len: u64,
@@ -75,16 +74,7 @@ impl TraceSink for FileSink {
         if self.open.is_some() {
             return Err(Error::Spec("FileSink: begin called twice".into()));
         }
-        let tmp = temp_path(&self.dest);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let guard = TempGuard {
-            path: tmp,
-            armed: true,
-        };
+        let (tmp, file) = TempFile::create(&self.dest)?;
         let head = (spec.textual.len() + spec.binary.len()) as u64;
         let trace_len = spec.trace_len() as u64;
         if let Some(n) = spec.n_traces {
@@ -100,7 +90,7 @@ impl TraceSink for FileSink {
         self.traces = 0;
         self.open = Some(Open {
             out,
-            guard,
+            tmp,
             endian: spec.endian,
             rev2_count,
             trace_len,
@@ -138,7 +128,7 @@ impl TraceSink for FileSink {
         };
         let Open {
             out,
-            mut guard,
+            tmp,
             endian,
             rev2_count,
             ..
@@ -148,25 +138,11 @@ impl TraceSink for FileSink {
         // not reach must not stay in the file.
         file.set_len(self.bytes)?;
         if rev2_count {
-            let mut word = match endian {
-                Endian::Little => self.traces.to_le_bytes(),
-                _ => self.traces.to_be_bytes(),
-            };
-            if endian == Endian::Pair {
-                pair_swap(&mut word);
-            }
+            let mut word = [0u8; 8];
+            endian::put_u64(&mut word, 0, self.traces, endian);
             file.write_all_at(&word, 3200 + 312)?;
         }
-        if self.sync {
-            file.sync_data()?;
-        }
-        drop(file);
-        fs::rename(&guard.path, &self.dest)?;
-        guard.armed = false;
-        if self.sync {
-            sync_dir(&parent_dir(&self.dest))?;
-        }
-        Ok(())
+        tmp.commit(file, &self.dest, self.sync)
     }
 }
 
@@ -175,6 +151,7 @@ mod tests {
     use super::*;
     use crate::ops::{self, Budget, Crop};
     use crate::File;
+    use std::fs;
 
     fn small() -> File {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/small.sgy");

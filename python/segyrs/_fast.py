@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import difflib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -116,8 +116,7 @@ class HeaderCache:
         # is the same word with the same dtype as the scanned one.
         scanned_spec = {name: (byte, "int32") for name, byte in line_bytes.items()}
         for name, byte, dtype in file.standard_fields():
-            if name not in scanned_spec:
-                scanned_spec[name] = (byte, dtype)
+            scanned_spec.setdefault(name, (byte, dtype))
         for name, col in scanned.items():
             want = self.fields.get(name)
             if want is not None and want == scanned_spec.get(name) and col.dtype == want[1]:
@@ -183,19 +182,10 @@ def label_positions_many(labels: np.ndarray, keys: Any, method: str | None, dim:
     return np.array([one(labels, k, method, dim) for k in keys], np.int64)
 
 
-def _points(vol: Volume, pos: dict[str, np.ndarray]) -> Volume:
+def _make_points(vol: Volume, rest: Sequence[str], traces: np.ndarray) -> Volume:
     from ._volume import Volume
 
-    lens = {len(p) for p in pos.values()}
-    if len(lens) > 1:
-        raise ValueError(f"point lists differ in length: { {d: len(p) for d, p in pos.items()} }")
-    tdims = vol._tdims
-    axes = [tdims.index(d) for d in pos]
-    rest = [d for d in tdims if d not in pos]
-    traces = np.moveaxis(vol._traces, axes, list(range(len(axes))))
-    traces = traces[tuple(pos[d] for d in pos)]
-    n = traces.shape[0]
-    labels = {"point": np.arange(n, dtype=np.int64)}
+    labels = {"point": np.arange(traces.shape[0], dtype=np.int64)}
     labels.update({d: vol._labels[d] for d in rest})
     for v in labels.values():
         v.setflags(write=False)
@@ -211,21 +201,24 @@ def _points(vol: Volume, pos: dict[str, np.ndarray]) -> Volume:
     )
 
 
+def _points(vol: Volume, pos: dict[str, np.ndarray]) -> Volume:
+    if len({len(p) for p in pos.values()}) > 1:
+        raise ValueError(f"point lists differ in length: { {d: len(p) for d, p in pos.items()} }")
+    tdims = vol._tdims
+    axes = [tdims.index(d) for d in pos]
+    rest = [d for d in tdims if d not in pos]
+    traces = np.moveaxis(vol._traces, axes, list(range(len(axes))))[tuple(pos.values())]
+    return _make_points(vol, rest, traces)
+
+
 def _check_keys(vol: Volume, keys: dict[str, Any]) -> None:
+    from ._volume import _bad_dim_error
+
     if not keys:
         raise ValueError("give at least one dim with a list of points")
     for dim in keys:
         if dim not in vol._tdims:
-            from ._volume import _LINE_DIMS, GeometryError
-
-            if dim in _LINE_DIMS or dim == "trace":
-                raise GeometryError(
-                    f"{dim!r} is not a trace dim of this Volume (dims {vol.dims}); "
-                    f"on the (trace, time) layout use sel({dim}=...)"
-                )
-            raise ValueError(
-                f"{dim!r} is not a trace dim (dims {vol.dims}){did_you_mean(dim, vol)}"
-            )
+            raise _bad_dim_error(vol, dim, trace_only=True)
 
 
 def isel_points(vol: Volume, keys: dict[str, Any]) -> Volume:
@@ -237,26 +230,14 @@ def isel_points(vol: Volume, keys: dict[str, Any]) -> Volume:
             raise ValueError(
                 "trace= takes file trace numbers on the Volume segyrs.open returned, alone"
             )
-        traces = _positions(np.atleast_1d(keys["trace"]), vol._src.n, "trace")
-        from ._volume import Volume
-
-        labels = {"point": np.arange(len(traces), dtype=np.int64)}
-        labels["point"].setflags(write=False)
-        return Volume._make(
-            vol._src,
-            ("point",),
-            traces,
-            labels,
-            vol._vsel,
-            dict(vol._scalars),
-            dict(vol._attrs),
-            False,
-        )
+        return _make_points(vol, (), _positions(np.atleast_1d(keys["trace"]), vol._src.n, "trace"))
     _check_keys(vol, keys)
-    pos = {}
-    for dim, key in keys.items():
-        n = vol._traces.shape[vol._tdims.index(dim)]
-        pos[dim] = np.atleast_1d(_positions(np.atleast_1d(key), n, dim))
+    pos = {
+        dim: np.atleast_1d(
+            _positions(np.atleast_1d(key), vol._traces.shape[vol._tdims.index(dim)], dim)
+        )
+        for dim, key in keys.items()
+    }
     return _points(vol, pos)
 
 

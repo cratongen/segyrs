@@ -21,10 +21,10 @@ mod source;
 pub use args::{resolve_plane, style_from_names, Plane, Window};
 pub use clip::{p98, percentile_abs};
 pub use color::{lut_index, lut_rows, Colormap, Polarity, Style, Wiggle};
-pub use plane::{Axis, Coord, Fixed, PlaneSpec, Section};
+pub use plane::{fmt_num, Axis, Coord, Fixed, PlaneSpec, Section};
 pub use render::{
-    effective_clip, map_image, notebook, picture, render, wiggle_note, Image, Picture, MARGINS,
-    NOTEBOOK_PIXELS, WIGGLE_MIN_SPACING,
+    effective_clip, map_image, notebook, picture, render, wiggle_displacement, wiggle_note, Image,
+    Picture, MARGINS, NOTEBOOK_PIXELS, WIGGLE_MIN_SPACING,
 };
 pub use source::{Dim, FileOwner, MapReader, Source};
 
@@ -74,6 +74,15 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The Python exception class and message for `err`.
+pub fn error_kind(err: &Error) -> (&'static str, String) {
+    match err {
+        Error::Core(e) => segyrs::bridge::python_error(e),
+        Error::UnsortedCoordinate { .. } => ("UnsortedCoordinate", err.to_string()),
+        _ => ("SegyrsError", err.to_string()),
+    }
+}
 
 fn join(dims: &[Dim]) -> String {
     dims.iter()

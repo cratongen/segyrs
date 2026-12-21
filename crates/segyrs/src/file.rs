@@ -2,7 +2,7 @@ use std::fs::File as FsFile;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -15,10 +15,14 @@ use crate::index_cache::IndexCache;
 use crate::sample::{self, Gain, SampleFormat, Samples};
 use crate::text::{self, TextHeader};
 
-const TEXT_BYTES: u64 = 3200;
-const BIN_BYTES: u64 = 400;
-const TRACE_HEADER: u64 = 240;
+pub(crate) const TEXT_BYTES: u64 = 3200;
+pub(crate) const BIN_BYTES: u64 = 400;
+pub(crate) const TRACE_HEADER: u64 = 240;
 const HEAD_BYTES: usize = (TEXT_BYTES + BIN_BYTES) as usize;
+
+fn io_err(kind: ErrorKind, msg: impl Into<String>) -> Error {
+    Error::Io(io::Error::new(kind, msg.into()))
+}
 
 /// Random access to a SEG-Y byte source. Callers do not map the file themselves.
 pub trait ReadAt: Send + Sync {
@@ -104,49 +108,33 @@ impl GeometrySource {
     }
 }
 
-impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        (**self).read_at(offset, buf)
-    }
+macro_rules! forward_read_at {
+    ($($wrapper:ident),*) => {$(
+        impl<T: ReadAt + ?Sized> ReadAt for $wrapper<T> {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+                (**self).read_at(offset, buf)
+            }
 
-    fn prefetch(&self, ranges: &[std::ops::Range<u64>]) -> Result<()> {
-        (**self).prefetch(ranges)
-    }
+            fn prefetch(&self, ranges: &[std::ops::Range<u64>]) -> Result<()> {
+                (**self).prefetch(ranges)
+            }
 
-    fn as_bytes(&self) -> Option<&[u8]> {
-        (**self).as_bytes()
-    }
+            fn as_bytes(&self) -> Option<&[u8]> {
+                (**self).as_bytes()
+            }
 
-    fn access_hint(&self, hint: AccessHint) {
-        (**self).access_hint(hint)
-    }
+            fn access_hint(&self, hint: AccessHint) {
+                (**self).access_hint(hint)
+            }
 
-    fn release(&self, range: std::ops::Range<u64>) {
-        (**self).release(range)
-    }
+            fn release(&self, range: std::ops::Range<u64>) {
+                (**self).release(range)
+            }
+        }
+    )*};
 }
 
-impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        (**self).read_at(offset, buf)
-    }
-
-    fn prefetch(&self, ranges: &[std::ops::Range<u64>]) -> Result<()> {
-        (**self).prefetch(ranges)
-    }
-
-    fn as_bytes(&self) -> Option<&[u8]> {
-        (**self).as_bytes()
-    }
-
-    fn access_hint(&self, hint: AccessHint) {
-        (**self).access_hint(hint)
-    }
-
-    fn release(&self, range: std::ops::Range<u64>) {
-        (**self).release(range)
-    }
-}
+forward_read_at!(Box, Arc);
 
 /// Mapped file, or a buffer filled with positional reads when mapping is refused.
 pub struct Storage {
@@ -168,10 +156,10 @@ impl Storage {
             Err(_) => {
                 let len = file.metadata()?.len();
                 let size = usize::try_from(len).map_err(|_| {
-                    Error::Io(io::Error::new(
+                    io_err(
                         ErrorKind::InvalidData,
                         "file is larger than this process can address",
-                    ))
+                    )
                 })?;
                 let mut data = vec![0u8; size];
                 crate::pio::FileExt::read_exact_at(&file, &mut data, 0)?;
@@ -183,10 +171,7 @@ impl Storage {
     }
 
     fn byte_len(&self) -> u64 {
-        match &self.kind {
-            StorageKind::Map(map) => map.len() as u64,
-            StorageKind::Mem(data) => data.len() as u64,
-        }
+        self.as_slice().len() as u64
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -223,23 +208,13 @@ fn map_file(file: &FsFile) -> std::io::Result<Mmap> {
 impl ReadAt for Storage {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let data = self.as_slice();
-        let start = usize::try_from(offset).map_err(|_| {
-            Error::Io(io::Error::new(
-                ErrorKind::InvalidInput,
-                "offset does not fit",
-            ))
-        })?;
-        let end = start.checked_add(buf.len()).ok_or_else(|| {
-            Error::Io(io::Error::new(
-                ErrorKind::InvalidInput,
-                "read range overflows",
-            ))
-        })?;
+        let start = usize::try_from(offset)
+            .map_err(|_| io_err(ErrorKind::InvalidInput, "offset does not fit"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| io_err(ErrorKind::InvalidInput, "read range overflows"))?;
         if end > data.len() {
-            return Err(Error::Io(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "read past end of file",
-            )));
+            return Err(io_err(ErrorKind::UnexpectedEof, "read past end of file"));
         }
         buf.copy_from_slice(&data[start..end]);
         Ok(())
@@ -369,6 +344,20 @@ pub struct Layout {
     pub measurement_system: u16,
 }
 
+impl Layout {
+    pub(crate) fn header_len(&self) -> usize {
+        (1 + usize::from(self.extra_trace_header_blocks)) * TRACE_HEADER as usize
+    }
+
+    pub(crate) fn stride(&self) -> u64 {
+        self.header_len() as u64 + u64::from(self.n_samples) * self.sample_format.width() as u64
+    }
+
+    pub(crate) fn trace_offset(&self, trace: u64) -> u64 {
+        self.data_start + trace * self.stride()
+    }
+}
+
 /// One decoded trace, or a group when `decode` is asked for several.
 #[derive(Clone, Debug)]
 pub struct TracePart {
@@ -376,21 +365,45 @@ pub struct TracePart {
     pub samples: Samples,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct TraceCols {
-    pub(crate) inline: Vec<i32>,
-    pub(crate) crossline: Vec<i32>,
-    pub(crate) offset: Vec<i32>,
-    pub(crate) scalco: Vec<i16>,
-    pub(crate) cdp_x: Vec<i32>,
-    pub(crate) cdp_y: Vec<i32>,
-    pub(crate) source_x: Vec<i32>,
-    pub(crate) source_y: Vec<i32>,
-    pub(crate) group_x: Vec<i32>,
-    pub(crate) group_y: Vec<i32>,
-    pub(crate) trace_id: Vec<i16>,
-    pub(crate) declared_ns: Vec<u32>,
+macro_rules! trace_cols {
+    ($($field:ident: $ty:ty),* $(,)?) => {
+        #[derive(Clone, Debug)]
+        pub(crate) struct TraceCols {
+            $(pub(crate) $field: Vec<$ty>,)*
+        }
+
+        struct Row {
+            $($field: $ty,)*
+        }
+
+        impl TraceCols {
+            fn with_capacity(n: usize) -> Self {
+                Self {
+                    $($field: Vec::with_capacity(n),)*
+                }
+            }
+
+            fn push(&mut self, row: Row) {
+                $(self.$field.push(row.$field);)*
+            }
+        }
+    };
 }
+
+trace_cols!(
+    inline: i32,
+    crossline: i32,
+    offset: i32,
+    scalco: i16,
+    cdp_x: i32,
+    cdp_y: i32,
+    source_x: i32,
+    source_y: i32,
+    group_x: i32,
+    group_y: i32,
+    trace_id: i16,
+    declared_ns: u32,
+);
 
 /// Everything the header scan needs, kept so the scan can run after open.
 #[derive(Clone, Copy, Debug)]
@@ -416,21 +429,11 @@ impl ScanPlan {
     /// The key words and the declared sample count of trace `t`.
     fn words<R: ReadAt + ?Sized>(&self, reader: &R, t: usize) -> Result<(Key, u32)> {
         let off = self.data_start + t as u64 * self.stride;
-        let len = self.header_len();
-        let mut buf;
-        let header = match reader.as_bytes() {
-            Some(all) => all
-                .get(off as usize..off as usize + len)
-                .ok_or_else(|| past_end("trace header"))?,
-            None => {
-                buf = vec![0u8; len];
-                reader.read_at(off, &mut buf)?;
-                &buf[..]
-            }
-        };
-        let key = self.keys.map(|b| field_i32(header, self.endian, b));
-        let ns = declared_ns(header, self.endian, self.header_blocks, self.ns, self.major);
-        Ok((key, ns))
+        with_header(reader, off, self.header_len(), |header| {
+            let key = self.keys.map(|b| field_i32(header, self.endian, b));
+            let ns = declared_ns(header, self.endian, self.header_blocks, self.ns, self.major);
+            (key, ns)
+        })
     }
 }
 
@@ -494,12 +497,7 @@ const FAST_SAMPLES: usize = 1024;
 pub struct File<R: ReadAt = Storage> {
     reader: R,
     path: PathBuf,
-    format: SampleFormat,
     gain: Option<Gain>,
-    ns: u32,
-    ntraces: usize,
-    data_start: u64,
-    header_blocks: u32,
     text_blocks: Vec<TextHeader>,
     binary_header: Vec<u8>,
     geometry: Geometry,
@@ -680,17 +678,17 @@ impl<R: ReadAt> File<R> {
                 GeometrySource::Assumed,
             ),
             None => {
-                let fingerprint = match cache {
-                    Some(_) => Some(fingerprint(&reader, &plan, format)?),
-                    None => None,
-                };
+                let fp = cache
+                    .map(|_| fingerprint(&reader, &plan, format))
+                    .transpose()?;
                 let loaded = cache
-                    .zip(fingerprint)
+                    .zip(fp)
                     .filter(|_| scan == Scan::Auto)
                     .and_then(|(c, fp)| c.load(fp, plan.ntraces));
-                let source = match loaded {
-                    Some(_) => GeometrySource::IndexCache,
-                    None => GeometrySource::Scan,
+                let source = if loaded.is_some() {
+                    GeometrySource::IndexCache
+                } else {
+                    GeometrySource::Scan
                 };
                 let scanned = match loaded {
                     Some(c) => c,
@@ -702,7 +700,7 @@ impl<R: ReadAt> File<R> {
                     }
                 };
                 let geometry = geometry_from(&scanned, options, plan.ntraces)?;
-                if let (Some(c), Some(fp), GeometrySource::Scan) = (cache, fingerprint, source) {
+                if let (Some(c), Some(fp), GeometrySource::Scan) = (cache, fp, source) {
                     c.store(fp, &scanned);
                 }
                 let _ = cols.set(scanned);
@@ -710,10 +708,6 @@ impl<R: ReadAt> File<R> {
             }
         };
         reader.access_hint(AccessHint::Random);
-        let header_blocks = planned.header_blocks;
-        let ns = planned.ns;
-        let ntraces = planned.ntraces;
-        let interval_us = planned.interval_us;
 
         let extended_textual_blocks = text_blocks
             .len()
@@ -723,12 +717,14 @@ impl<R: ReadAt> File<R> {
             revision,
             sample_format: format,
             source_endian: endian,
-            n_traces: ntraces as u64,
-            n_samples: ns,
-            sample_interval_us: interval_us,
+            n_traces: planned.ntraces as u64,
+            n_samples: planned.ns,
+            sample_interval_us: planned.interval_us,
             extended_textual_blocks,
-            extra_trace_header_blocks: header_blocks.saturating_sub(1).min(u32::from(u16::MAX))
-                as u16,
+            extra_trace_header_blocks: planned
+                .header_blocks
+                .saturating_sub(1)
+                .min(u32::from(u16::MAX)) as u16,
             data_start,
             binary_format_code: header_code,
             measurement_system: endian::u16_at(&head, 3254, endian),
@@ -737,12 +733,7 @@ impl<R: ReadAt> File<R> {
         Ok(Self {
             reader,
             path: PathBuf::new(),
-            format,
             gain: options.gain,
-            ns,
-            ntraces,
-            data_start,
-            header_blocks,
             text_blocks,
             binary_header: head[3200..3600].to_vec(),
             geometry,
@@ -819,11 +810,23 @@ impl<R: ReadAt> File<R> {
     /// [`File::verify_traces`] checks every header). Otherwise a guard that
     /// changes nothing.
     pub fn readahead_for(&self, traces: usize) -> Readahead<'_, R> {
-        if traces >= self.ntraces / 16 {
+        if traces >= self.plan.ntraces / 16 {
             self.readahead()
         } else {
             Readahead { file: None }
         }
+    }
+
+    /// Raw primary and extended textual blocks in file order (3200 bytes each).
+    pub(crate) fn raw_textual_bytes(&self) -> Result<Vec<u8>> {
+        let tb = TEXT_BYTES as usize;
+        let mut text = vec![0u8; self.layout.data_start as usize - BIN_BYTES as usize];
+        self.reader.read_at(0, &mut text[..tb])?;
+        if text.len() > tb {
+            self.reader
+                .read_at(TEXT_BYTES + BIN_BYTES, &mut text[tb..])?;
+        }
+        Ok(text)
     }
 
     /// Check every trace header against the assumed grid, once, in parallel.
@@ -854,17 +857,21 @@ impl<R: ReadAt> File<R> {
     /// their headers, which share pages with the samples a read fetches next.
     /// A list that covers a large part of the file checks every header once.
     pub fn verify_traces(&self, traces: &[u64]) -> Result<()> {
+        self.verify_iter(traces.len(), |i| traces[i])
+    }
+
+    fn verify_iter(&self, count: usize, trace_at: impl Fn(usize) -> u64 + Sync) -> Result<()> {
         let Some(grid) = self.assumed else {
             return Ok(());
         };
         if let Some(done) = self.verified.get() {
             return done.map_or(Ok(()), |b| Err(b.error()));
         }
-        if traces.len() >= self.ntraces / 16 {
+        if count >= self.plan.ntraces / 16 {
             return self.verify_geometry();
         }
-        let check = |&t: &u64| -> Result<()> {
-            let t = self.check_trace(t)?;
+        let check = |i: usize| -> Result<()> {
+            let t = self.check_trace(trace_at(i))?;
             let (found, trace_ns) = self.plan.words(&self.reader, t)?;
             let expected = grid.predict(t);
             if found != expected {
@@ -885,11 +892,11 @@ impl<R: ReadAt> File<R> {
             }
             Ok(())
         };
-        if traces.len() < 64 {
-            traces.iter().try_for_each(check)
+        if count < 64 {
+            (0..count).try_for_each(check)
         } else {
-            traces
-                .par_iter()
+            (0..count)
+                .into_par_iter()
                 .map(check)
                 .find_first(Result::is_err)
                 .unwrap_or(Ok(()))
@@ -924,7 +931,7 @@ impl<R: ReadAt> File<R> {
     }
 
     pub fn format(&self) -> SampleFormat {
-        self.format
+        self.layout.sample_format
     }
 
     pub fn gain(&self) -> Option<Gain> {
@@ -943,12 +950,7 @@ impl<R: ReadAt> File<R> {
         File {
             reader: f(self.reader),
             path: self.path,
-            format: self.format,
             gain: self.gain,
-            ns: self.ns,
-            ntraces: self.ntraces,
-            data_start: self.data_start,
-            header_blocks: self.header_blocks,
             text_blocks: self.text_blocks,
             binary_header: self.binary_header,
             geometry: self.geometry,
@@ -972,84 +974,39 @@ impl<R: ReadAt> File<R> {
     }
 
     pub fn stride(&self) -> u64 {
-        stride_of(self.header_blocks, self.ns, self.format.width() as u64)
-    }
-
-    pub fn inline(&self) -> &[i32] {
-        &self.cols().inline
-    }
-
-    pub fn crossline(&self) -> &[i32] {
-        &self.cols().crossline
-    }
-
-    pub fn offset(&self) -> &[i32] {
-        &self.cols().offset
-    }
-
-    pub fn scalco(&self) -> &[i16] {
-        &self.cols().scalco
-    }
-
-    pub fn cdp_x(&self) -> &[i32] {
-        &self.cols().cdp_x
-    }
-
-    pub fn cdp_y(&self) -> &[i32] {
-        &self.cols().cdp_y
-    }
-
-    pub fn source_x(&self) -> &[i32] {
-        &self.cols().source_x
-    }
-
-    pub fn source_y(&self) -> &[i32] {
-        &self.cols().source_y
-    }
-
-    pub fn group_x(&self) -> &[i32] {
-        &self.cols().group_x
-    }
-
-    pub fn group_y(&self) -> &[i32] {
-        &self.cols().group_y
-    }
-
-    pub fn trace_id(&self) -> &[i16] {
-        &self.cols().trace_id
+        self.plan.stride
     }
 
     /// On-disk standard trace header, file byte order.
     pub fn header_bytes(&self, trace: u64) -> Result<Vec<u8>> {
-        self.read_trace_header(trace, TRACE_HEADER as usize)
+        let trace = self.check_trace(trace)?;
+        let mut buf = vec![0u8; TRACE_HEADER as usize];
+        self.reader
+            .read_at(self.layout.trace_offset(trace as u64), &mut buf)?;
+        Ok(buf)
     }
 
     /// On-disk sample bytes for one trace, file byte order.
     pub fn sample_bytes(&self, trace: u64) -> Result<Vec<u8>> {
         self.verify_traces(&[trace])?;
         let trace = self.check_trace(trace)?;
-        let width = self.format.width();
-        let off = self.sample_offset(trace);
-        let mut buf = vec![0u8; self.ns as usize * width];
+        let mut buf = vec![0u8; self.layout.n_samples as usize * self.format().width()];
         if buf.is_empty() {
             return Ok(buf);
         }
         self.samples_read.fetch_add(1, Ordering::Relaxed);
-        self.reader.read_at(off, &mut buf)?;
+        self.reader.read_at(self.sample_offset(trace), &mut buf)?;
         Ok(buf)
     }
 
     /// Decode traces by file index. Indices may be sparse. Order follows `indices`.
     pub fn decode_indices(&self, indices: &[u32]) -> Result<Samples> {
-        if indices.is_empty() {
-            return Ok(sample::empty_samples(self.format, 0));
-        }
-        let _ra = self.readahead_for(indices.len());
-        let parts: Result<Vec<Samples>> = indices
-            .par_iter()
-            .map(|&index| self.decode_one(index as usize))
-            .collect();
-        Ok(concat_samples(parts?))
+        self.decode_window(
+            indices.len(),
+            |i| u64::from(indices[i]),
+            0,
+            self.layout.n_samples as usize,
+        )
     }
 
     /// Decode samples `start..stop` of each listed trace into one buffer.
@@ -1059,102 +1016,103 @@ impl<R: ReadAt> File<R> {
     /// parallel straight into the output, with no per-trace allocation when the
     /// source is mapped. `samples_read` counts one per trace.
     pub fn read_window(&self, traces: &[u64], start: usize, stop: usize) -> Result<Samples> {
-        let ns = self.ns as usize;
-        if start > stop || stop > ns {
-            return Err(Error::Io(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("sample window {start}..{stop} is outside 0..{ns}"),
-            )));
-        }
-        for &trace in traces {
-            self.check_trace(trace)?;
-        }
-        let _ra = self.readahead_for(traces.len());
-        self.verify_traces(traces)?;
-        let width = stop - start;
-        let total = traces.len().checked_mul(width).ok_or_else(|| {
-            Error::Io(io::Error::new(
-                ErrorKind::InvalidInput,
-                "selection size overflows",
-            ))
-        })?;
-        let mut out = sample::empty_samples(self.format, total);
-        if total == 0 {
-            return Ok(out);
-        }
-        self.samples_read
-            .fetch_add(traces.len() as u64, Ordering::Relaxed);
-        let decode = |trace: u64, dst: sample::SamplesMut<'_>| -> Result<()> {
-            let bpw = self.format.width();
-            let off = self.sample_offset(trace as usize) + (start * bpw) as u64;
-            let len = width * bpw;
-            match self.reader.as_bytes() {
-                Some(all) => {
-                    let lo = off as usize;
-                    let bytes = all.get(lo..lo + len).ok_or_else(|| {
-                        Error::Io(io::Error::new(
-                            ErrorKind::UnexpectedEof,
-                            "read past end of file",
-                        ))
-                    })?;
-                    sample::decode_into(bytes, self.format, self.endian(), self.gain, dst);
-                }
-                None => {
-                    let mut buf = vec![0u8; len];
-                    self.reader.read_at(off, &mut buf)?;
-                    sample::decode_into(&buf, self.format, self.endian(), self.gain, dst);
-                }
-            }
-            Ok(())
-        };
-        macro_rules! fill {
-            ($v:expr, $variant:ident) => {
-                $v.par_chunks_mut(width)
-                    .zip(traces.par_iter())
-                    .try_for_each(|(chunk, &t)| decode(t, sample::SamplesMut::$variant(chunk)))
-            };
-        }
-        match &mut out {
-            Samples::I8(v) => fill!(v, I8),
-            Samples::U8(v) => fill!(v, U8),
-            Samples::I16(v) => fill!(v, I16),
-            Samples::U16(v) => fill!(v, U16),
-            Samples::I32(v) => fill!(v, I32),
-            Samples::U32(v) => fill!(v, U32),
-            Samples::I64(v) => fill!(v, I64),
-            Samples::U64(v) => fill!(v, U64),
-            Samples::F32(v) => fill!(v, F32),
-            Samples::F64(v) => fill!(v, F64),
-        }?;
-        Ok(out)
+        self.decode_window(traces.len(), |i| traces[i], start, stop)
     }
 
     pub fn decode(&self, start: usize, count: usize) -> Result<Samples> {
         let end = start
             .checked_add(count)
             .ok_or_else(|| range_error(start, count))?;
-        if end > self.ntraces {
+        if end > self.plan.ntraces {
             return Err(range_error(start, count));
         }
-        let _ra = self.readahead_for(count);
-        let parts: Result<Vec<Samples>> = (0..count)
-            .into_par_iter()
-            .map(|i| self.decode_one(start + i))
-            .collect();
-        Ok(concat_samples(parts?))
+        self.decode_window(
+            count,
+            |i| (start + i) as u64,
+            0,
+            self.layout.n_samples as usize,
+        )
     }
 
     pub fn par_traces(&self) -> Result<Vec<TracePart>> {
         let _ra = self.readahead();
-        (0..self.ntraces)
+        self.verify_geometry()?;
+        let ns = self.layout.n_samples as usize;
+        (0..self.plan.ntraces)
             .into_par_iter()
             .map(|i| {
                 Ok(TracePart {
                     index: i as u64,
-                    samples: self.decode_one(i)?,
+                    samples: self.decode_window(1, |_| i as u64, 0, ns)?,
                 })
             })
             .collect()
+    }
+
+    fn decode_window(
+        &self,
+        count: usize,
+        trace_at: impl Fn(usize) -> u64 + Sync,
+        start: usize,
+        stop: usize,
+    ) -> Result<Samples> {
+        let ns = self.layout.n_samples as usize;
+        if start > stop || stop > ns {
+            return Err(io_err(
+                ErrorKind::InvalidInput,
+                format!("sample window {start}..{stop} is outside 0..{ns}"),
+            ));
+        }
+        if count == 0 {
+            return Ok(sample::empty_samples(self.format(), 0));
+        }
+        for i in 0..count {
+            self.check_trace(trace_at(i))?;
+        }
+        let _ra = self.readahead_for(count);
+        self.verify_iter(count, &trace_at)?;
+        let width = stop - start;
+        let total = count
+            .checked_mul(width)
+            .ok_or_else(|| io_err(ErrorKind::InvalidInput, "selection size overflows"))?;
+        let mut out = sample::empty_samples(self.format(), total);
+        if total == 0 {
+            return Ok(out);
+        }
+        self.samples_read.fetch_add(count as u64, Ordering::Relaxed);
+        let format = self.format();
+        let bpw = format.width();
+        let len = width * bpw;
+        let decode = |trace: u64, dst: sample::SamplesMut<'_>| -> Result<()> {
+            let off = self.sample_offset(trace as usize) + (start * bpw) as u64;
+            match self.reader.as_bytes() {
+                Some(all) => {
+                    let lo = off as usize;
+                    let bytes = all
+                        .get(lo..lo + len)
+                        .ok_or_else(|| io_err(ErrorKind::UnexpectedEof, "read past end of file"))?;
+                    sample::decode_into(bytes, format, self.endian(), self.gain, dst);
+                }
+                None => {
+                    let mut buf = vec![0u8; len];
+                    self.reader.read_at(off, &mut buf)?;
+                    sample::decode_into(&buf, format, self.endian(), self.gain, dst);
+                }
+            }
+            Ok(())
+        };
+        macro_rules! fill {
+            ($($var:ident),*) => {
+                match &mut out {
+                    $(Samples::$var(v) => v
+                        .par_chunks_mut(width)
+                        .enumerate()
+                        .try_for_each(|(i, chunk)| decode(trace_at(i), sample::SamplesMut::$var(chunk))),)*
+                }
+            };
+        }
+        fill!(I8, U8, I16, U16, I32, U32, I64, U64, F32, F64)?;
+        Ok(out)
     }
 
     /// Parallel scan of the requested header fields. One column entry per trace.
@@ -1165,21 +1123,21 @@ impl<R: ReadAt> File<R> {
     pub fn par_header_columns(&self, spec: &HeaderSpec) -> Result<HeaderColumns> {
         let _ra = self.readahead();
         self.verify_geometry()?;
-        let header_len = u64::from(self.header_blocks) * TRACE_HEADER;
+        let header_len = self.plan.header_len() as u64;
         for field in &spec.fields {
             let width = field.dtype.width() as u64;
             if field.byte == 0 || u64::from(field.byte - 1) + width > header_len {
-                return Err(Error::Io(io::Error::new(
+                return Err(io_err(
                     ErrorKind::InvalidInput,
                     format!(
                         "header field byte {} width {} is outside the trace header",
                         field.byte, width
                     ),
-                )));
+                ));
             }
         }
         let endian = self.endian();
-        let n = self.ntraces;
+        let n = self.plan.ntraces;
         let cols: Result<Vec<ColumnValues>> = spec
             .fields
             .par_iter()
@@ -1190,10 +1148,9 @@ impl<R: ReadAt> File<R> {
 
     /// One header field for every trace, read in parallel straight into its column.
     fn header_column(&self, field: &HeaderField, endian: Endian, n: usize) -> Result<ColumnValues> {
-        let at = u64::from(field.byte - 1);
         let width = field.dtype.width();
         let stride = self.stride();
-        let base = self.data_start + at;
+        let base = self.layout.data_start + u64::from(field.byte - 1);
         let all = self.reader.as_bytes();
         let word = |i: usize| -> Result<[u8; 8]> {
             let off = base + i as u64 * stride;
@@ -1201,12 +1158,9 @@ impl<R: ReadAt> File<R> {
             match all {
                 Some(all) => {
                     let lo = off as usize;
-                    let src = all.get(lo..lo + width).ok_or_else(|| {
-                        Error::Io(io::Error::new(
-                            ErrorKind::UnexpectedEof,
-                            "header field extends past the end of file",
-                        ))
-                    })?;
+                    let src = all
+                        .get(lo..lo + width)
+                        .ok_or_else(|| past_end("header field"))?;
                     raw[..width].copy_from_slice(src);
                 }
                 None => self.reader.read_at(off, &mut raw[..width])?,
@@ -1234,57 +1188,52 @@ impl<R: ReadAt> File<R> {
         })
     }
 
-    fn decode_one(&self, index: usize) -> Result<Samples> {
-        let ns = self.ns as usize;
-        let mut out = sample::empty_samples(self.format, ns);
-        if ns == 0 {
-            return Ok(out);
-        }
-        let bytes = self.sample_bytes(index as u64)?;
-        sample::decode_trace(
-            &bytes,
-            self.format,
-            self.endian(),
-            self.gain,
-            0,
-            ns,
-            &mut out,
-        );
-        Ok(out)
-    }
-
     fn sample_offset(&self, trace: usize) -> u64 {
-        self.data_start
-            + trace as u64 * self.stride()
-            + u64::from(self.header_blocks) * TRACE_HEADER
+        self.layout.data_start + trace as u64 * self.plan.stride + self.plan.header_len() as u64
     }
 
     fn check_trace(&self, trace: u64) -> Result<usize> {
-        if trace >= self.ntraces as u64 {
-            return Err(Error::Io(io::Error::new(
+        if trace >= self.plan.ntraces as u64 {
+            return Err(io_err(
                 ErrorKind::InvalidInput,
-                format!("trace {trace} is outside 0..{}", self.ntraces),
-            )));
+                format!("trace {trace} is outside 0..{}", self.plan.ntraces),
+            ));
         }
         Ok(trace as usize)
     }
-
-    fn read_trace_header(&self, trace: u64, len: usize) -> Result<Vec<u8>> {
-        let trace = self.check_trace(trace)?;
-        let off = self.data_start + trace as u64 * self.stride();
-        let mut buf = vec![0u8; len];
-        if len > 0 {
-            self.reader.read_at(off, &mut buf)?;
-        }
-        Ok(buf)
-    }
 }
 
+macro_rules! trace_col_getters {
+    ($($name:ident: $ty:ty),* $(,)?) => {
+        impl<R: ReadAt> File<R> {
+            $(
+                pub fn $name(&self) -> &[$ty] {
+                    &self.cols().$name
+                }
+            )*
+        }
+    };
+}
+
+trace_col_getters!(
+    inline: i32,
+    crossline: i32,
+    offset: i32,
+    scalco: i16,
+    cdp_x: i32,
+    cdp_y: i32,
+    source_x: i32,
+    source_y: i32,
+    group_x: i32,
+    group_y: i32,
+    trace_id: i16,
+);
+
 fn range_error(start: usize, count: usize) -> Error {
-    Error::Io(io::Error::new(
+    io_err(
         ErrorKind::InvalidInput,
         format!("trace range {start}..{} is outside the file", start + count),
-    ))
+    )
 }
 
 struct Located<'a, R: ReadAt + ?Sized> {
@@ -1434,29 +1383,6 @@ fn stride_of(header_blocks: u32, ns: u32, width: u64) -> u64 {
     u64::from(header_blocks) * TRACE_HEADER + u64::from(ns) * width
 }
 
-fn concat_samples(mut parts: Vec<Samples>) -> Samples {
-    if parts.is_empty() {
-        return Samples::F32(Vec::new());
-    }
-    let mut acc = parts.remove(0);
-    for part in parts {
-        match (&mut acc, part) {
-            (Samples::F32(a), Samples::F32(b)) => a.extend(b),
-            (Samples::F64(a), Samples::F64(b)) => a.extend(b),
-            (Samples::I32(a), Samples::I32(b)) => a.extend(b),
-            (Samples::U32(a), Samples::U32(b)) => a.extend(b),
-            (Samples::I16(a), Samples::I16(b)) => a.extend(b),
-            (Samples::U16(a), Samples::U16(b)) => a.extend(b),
-            (Samples::I64(a), Samples::I64(b)) => a.extend(b),
-            (Samples::U64(a), Samples::U64(b)) => a.extend(b),
-            (Samples::I8(a), Samples::I8(b)) => a.extend(b),
-            (Samples::U8(a), Samples::U8(b)) => a.extend(b),
-            _ => unreachable!("mixed sample buffers"),
-        }
-    }
-    acc
-}
-
 fn choose_endian(head: &[u8], file_len: u64, options: &OpenOptions) -> Result<Endian> {
     let raw_sig = [head[3296], head[3297], head[3298], head[3299]];
     let signature = u32::from_be_bytes(raw_sig);
@@ -1491,39 +1417,20 @@ fn choose_endian(head: &[u8], file_len: u64, options: &OpenOptions) -> Result<En
 }
 
 fn score(head: &[u8], file_len: u64, endian: Endian) -> i32 {
-    let format = endian::u16_at(head, 3224, endian);
+    let format = SampleFormat::from_code(endian::u16_at(head, 3224, endian));
     let ns = endian::u16_at(head, 3220, endian);
     let dt = endian::u16_at(head, 3216, endian);
-    let rev = head[3500];
     let ntext = endian::i16_at(head, 3504, endian);
-    let mut score = 0;
-    if SampleFormat::from_code(format).is_some() {
-        score += 8;
-    } else {
-        score -= 20;
-    }
-    if ns > 0 {
-        score += 2;
-    }
-    if dt > 0 {
-        score += 1;
-    }
-    if rev <= 2 {
-        score += 1;
-    }
-    if (-1..64).contains(&i32::from(ntext)) {
-        score += 1;
-    }
-    if let Some(format) = SampleFormat::from_code(format) {
-        if ntext >= 0 {
-            let start = TEXT_BYTES + BIN_BYTES + u64::from(ntext as u16) * TEXT_BYTES;
-            if start <= file_len && ns > 0 {
-                let stride = TRACE_HEADER + u64::from(ns) * format.width() as u64;
-                let payload = file_len - start;
-                if stride > 0 && payload % stride == 0 {
-                    score += 12;
-                }
-            }
+    let mut score = if format.is_some() { 8 } else { -20 }
+        + i32::from(ns > 0) * 2
+        + i32::from(dt > 0)
+        + i32::from(head[3500] <= 2)
+        + i32::from((-1..64).contains(&i32::from(ntext)));
+    if let Some(format) = format.filter(|_| ntext >= 0 && ns > 0) {
+        let start = TEXT_BYTES + BIN_BYTES + u64::from(ntext as u16) * TEXT_BYTES;
+        let stride = TRACE_HEADER + u64::from(ns) * format.width() as u64;
+        if start <= file_len && (file_len - start) % stride == 0 {
+            score += 12;
         }
     }
     score
@@ -1813,10 +1720,30 @@ fn check_declared_ns(cols: &TraceCols, plan: &ScanPlan) -> Result<()> {
 }
 
 fn past_end(what: &str) -> Error {
-    Error::Io(io::Error::new(
+    io_err(
         ErrorKind::UnexpectedEof,
         format!("{what} extends past the end of file"),
-    ))
+    )
+}
+
+fn with_header<R: ReadAt + ?Sized, T>(
+    reader: &R,
+    off: u64,
+    len: usize,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Result<T> {
+    match reader.as_bytes() {
+        Some(all) => Ok(f(all
+            .get(off as usize..off as usize + len)
+            .ok_or_else(|| past_end("trace header"))?)),
+        None => {
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                reader.read_at(off, &mut buf)?;
+            }
+            Ok(f(&buf))
+        }
+    }
 }
 
 fn read_columns<R: ReadAt + ?Sized>(reader: &R, plan: &ScanPlan) -> Result<TraceCols> {
@@ -1827,23 +1754,9 @@ fn read_columns<R: ReadAt + ?Sized>(reader: &R, plan: &ScanPlan) -> Result<Trace
     let header_len = plan.header_len();
     let endian = plan.endian;
     let [inline_byte, crossline_byte, offset_byte] = plan.keys;
-    let all = reader.as_bytes();
     let row = |i: usize| -> Result<Row> {
         let off = plan.data_start + i as u64 * stride;
-        let mut buf;
-        let header = match all {
-            Some(all) => all
-                .get(off as usize..off as usize + header_len)
-                .ok_or_else(|| past_end("trace header"))?,
-            None => {
-                buf = vec![0u8; header_len];
-                if header_len > 0 {
-                    reader.read_at(off, &mut buf)?;
-                }
-                &buf[..]
-            }
-        };
-        Ok(Row {
+        with_header(reader, off, header_len, |header| Row {
             inline: field_i32(header, endian, inline_byte),
             crossline: field_i32(header, endian, crossline_byte),
             offset: field_i32(header, endian, offset_byte),
@@ -1871,50 +1784,11 @@ fn read_columns<R: ReadAt + ?Sized>(reader: &R, plan: &ScanPlan) -> Result<Trace
             plan.data_start + first as u64 * stride..plan.data_start + last as u64 * stride,
         );
     }
-    let mut cols = TraceCols {
-        inline: Vec::with_capacity(ntraces),
-        crossline: Vec::with_capacity(ntraces),
-        offset: Vec::with_capacity(ntraces),
-        scalco: Vec::with_capacity(ntraces),
-        cdp_x: Vec::with_capacity(ntraces),
-        cdp_y: Vec::with_capacity(ntraces),
-        source_x: Vec::with_capacity(ntraces),
-        source_y: Vec::with_capacity(ntraces),
-        group_x: Vec::with_capacity(ntraces),
-        group_y: Vec::with_capacity(ntraces),
-        trace_id: Vec::with_capacity(ntraces),
-        declared_ns: Vec::with_capacity(ntraces),
-    };
+    let mut cols = TraceCols::with_capacity(ntraces);
     for row in rows {
-        cols.inline.push(row.inline);
-        cols.crossline.push(row.crossline);
-        cols.offset.push(row.offset);
-        cols.scalco.push(row.scalco);
-        cols.cdp_x.push(row.cdp_x);
-        cols.cdp_y.push(row.cdp_y);
-        cols.source_x.push(row.source_x);
-        cols.source_y.push(row.source_y);
-        cols.group_x.push(row.group_x);
-        cols.group_y.push(row.group_y);
-        cols.trace_id.push(row.trace_id);
-        cols.declared_ns.push(row.declared_ns);
+        cols.push(row);
     }
     Ok(cols)
-}
-
-struct Row {
-    inline: i32,
-    crossline: i32,
-    offset: i32,
-    scalco: i16,
-    cdp_x: i32,
-    cdp_y: i32,
-    source_x: i32,
-    source_y: i32,
-    group_x: i32,
-    group_y: i32,
-    trace_id: i16,
-    declared_ns: u32,
 }
 
 fn field_i32(header: &[u8], endian: Endian, byte_1based: u16) -> i32 {
@@ -1922,17 +1796,19 @@ fn field_i32(header: &[u8], endian: Endian, byte_1based: u16) -> i32 {
 }
 
 fn word_i16(header: &[u8], endian: Endian, off: usize) -> i16 {
-    if off + 2 > header.len() {
-        return 0;
+    if off + 2 <= header.len() {
+        endian::i16_at(header, off, endian)
+    } else {
+        0
     }
-    endian::i16_at(header, off, endian)
 }
 
 fn word_i32(header: &[u8], endian: Endian, off: usize) -> i32 {
-    if off + 4 > header.len() {
-        return 0;
+    if off + 4 <= header.len() {
+        endian::i32_at(header, off, endian)
+    } else {
+        0
     }
-    endian::i32_at(header, off, endian)
 }
 
 fn declared_ns(header: &[u8], endian: Endian, header_blocks: u32, file_ns: u32, major: u8) -> u32 {
@@ -1956,7 +1832,6 @@ fn declared_ns(header: &[u8], endian: Endian, header_blocks: u32, file_ns: u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// An in-memory source that records the advice it is given.
     struct Logged {

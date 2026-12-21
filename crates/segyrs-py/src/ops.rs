@@ -5,7 +5,7 @@
 //! budget go straight to a temp file that is renamed into place at the end.
 //! Nothing holds the whole output in memory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use numpy::{IntoPyArray, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
@@ -19,18 +19,34 @@ use crate::write::trace_list;
 use crate::{samples_2d, to_py, File};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(crop, m)?)?;
-    m.add_function(wrap_pyfunction!(filter, m)?)?;
-    m.add_function(wrap_pyfunction!(resort, m)?)?;
-    m.add_function(wrap_pyfunction!(slice_horizon, m)?)?;
-    m.add_function(wrap_pyfunction!(to_regular, m)?)?;
-    m.add_function(wrap_pyfunction!(to_regular_file, m)?)?;
-    m.add_function(wrap_pyfunction!(concat, m)?)?;
-    m.add_function(wrap_pyfunction!(stats, m)?)?;
-    m.add_function(wrap_pyfunction!(rms, m)?)?;
-    m.add_function(wrap_pyfunction!(clip, m)?)?;
-    m.add_function(wrap_pyfunction!(check_budget, m)?)?;
+    add_fns!(
+        m,
+        crop,
+        filter,
+        resort,
+        slice_horizon,
+        to_regular,
+        to_regular_file,
+        concat,
+        stats,
+        rms,
+        clip,
+        check_budget
+    );
     Ok(())
+}
+
+fn with_sink<T: Send>(
+    py: Python<'_>,
+    path: &Path,
+    sync: bool,
+    f: impl FnOnce(&mut FileSink) -> segyrs::Result<T> + Send,
+) -> PyResult<T> {
+    py.detach(|| {
+        let mut sink = FileSink::new(path, sync);
+        f(&mut sink)
+    })
+    .map_err(to_py)
 }
 
 /// Raise `BudgetError` when `need` bytes do not fit `budget`. Nothing is allocated.
@@ -102,11 +118,7 @@ fn crop(
     };
     let b = self::budget(budget.as_ref())?;
     let src = &file.inner;
-    py.detach(|| {
-        let mut sink = FileSink::new(&path, sync);
-        ops::crop(src, &list, &spec, b, &mut sink)
-    })
-    .map_err(to_py)
+    with_sink(py, &path, sync, |s| ops::crop(src, &list, &spec, b, s))
 }
 
 /// `(field, min, max, values)`.
@@ -174,26 +186,20 @@ fn resort<'py>(
     opts.sorting_code = sorting_code;
     opts.tmp_dir = tmp_dir;
     let src = &file.inner;
-    let report = py
-        .detach(|| {
-            let mut sink = FileSink::new(&path, sync);
-            ops::resort(src, &keys, &opts, &mut sink)
-        })
-        .map_err(to_py)?;
-    let d = PyDict::new(py);
-    d.set_item("already_sorted", report.already_sorted)?;
-    d.set_item(
-        "strategy",
-        match report.strategy {
-            SortStrategy::Auto => "auto",
-            SortStrategy::InMemory => "memory",
-            SortStrategy::Gather => "gather",
-            SortStrategy::External => "external",
-        },
-    )?;
-    d.set_item("runs", report.runs)?;
-    d.set_item("spilled_bytes", report.spilled_bytes)?;
-    Ok(d)
+    let report = with_sink(py, &path, sync, |sink| ops::resort(src, &keys, &opts, sink))?;
+    let strategy = match report.strategy {
+        SortStrategy::Auto => "auto",
+        SortStrategy::InMemory => "memory",
+        SortStrategy::Gather => "gather",
+        SortStrategy::External => "external",
+    };
+    Ok(py_dict!(
+        py,
+        "already_sorted" => report.already_sorted,
+        "strategy" => strategy,
+        "runs" => report.runs,
+        "spilled_bytes" => report.spilled_bytes,
+    ))
 }
 
 /// `above + 1 + below` samples around `index[i]` of each trace, and a validity mask.
@@ -222,24 +228,25 @@ fn slice_horizon(
     Ok((data, valid))
 }
 
-/// The dense grid of `traces` in RAM: `(samples, shape, mask, inlines, crosslines, offsets)`.
-#[pyfunction]
-#[pyo3(signature = (file, traces=None, fill=0.0, budget=None))]
-#[allow(clippy::type_complexity)]
-fn to_regular(
-    py: Python<'_>,
-    file: PyRef<'_, File>,
-    traces: Option<PyReadonlyArray1<'_, i64>>,
-    fill: f64,
-    budget: Option<Bound<'_, PyAny>>,
-) -> PyResult<(
+type RegularOut = (
     Py<PyAny>,
     Vec<usize>,
     Py<PyAny>,
     Py<PyAny>,
     Py<PyAny>,
     Py<PyAny>,
-)> {
+);
+
+/// The dense grid of `traces` in RAM: `(samples, shape, mask, inlines, crosslines, offsets)`.
+#[pyfunction]
+#[pyo3(signature = (file, traces=None, fill=0.0, budget=None))]
+fn to_regular(
+    py: Python<'_>,
+    file: PyRef<'_, File>,
+    traces: Option<PyReadonlyArray1<'_, i64>>,
+    fill: f64,
+    budget: Option<Bound<'_, PyAny>>,
+) -> PyResult<RegularOut> {
     let list = traces_of(&file, traces.as_ref())?;
     let b = self::budget(budget.as_ref())?;
     let src = &file.inner;
@@ -274,12 +281,9 @@ fn to_regular_file(
     let list = traces_of(&file, traces.as_ref())?;
     let b = self::budget(budget.as_ref())?;
     let src = &file.inner;
-    let report = py
-        .detach(|| {
-            let mut sink = FileSink::new(&path, sync);
-            ops::to_regular_stream(src, &list, fill, b, &mut sink)
-        })
-        .map_err(to_py)?;
+    let report = with_sink(py, &path, sync, |sink| {
+        ops::to_regular_stream(src, &list, fill, b, sink)
+    })?;
     Ok((report.cells, report.filled))
 }
 
@@ -295,11 +299,7 @@ fn concat(
 ) -> PyResult<u64> {
     let b = self::budget(budget.as_ref())?;
     let srcs: Vec<&segyrs::File<crate::interop::Source>> = files.iter().map(|f| &f.inner).collect();
-    py.detach(|| {
-        let mut sink = FileSink::new(&path, sync);
-        ops::concat(&srcs, b, &mut sink)
-    })
-    .map_err(to_py)
+    with_sink(py, &path, sync, |sink| ops::concat(&srcs, b, sink))
 }
 
 /// Statistics over `traces`, every sample, NaN and infinities counted apart.
@@ -313,17 +313,18 @@ fn stats<'py>(
     let list = traces_of(&file, traces.as_ref())?;
     let src = &file.inner;
     let s = py.detach(|| ops::stats(src, &list)).map_err(to_py)?;
-    let d = PyDict::new(py);
-    d.set_item("count", s.count)?;
-    d.set_item("nan", s.nan)?;
-    d.set_item("infinite", s.infinite)?;
-    d.set_item("min", s.min)?;
-    d.set_item("max", s.max)?;
-    d.set_item("mean", s.mean)?;
-    d.set_item("std", s.std())?;
-    d.set_item("variance", s.variance())?;
-    d.set_item("rms", s.rms())?;
-    Ok(d)
+    Ok(py_dict!(
+        py,
+        "count" => s.count,
+        "nan" => s.nan,
+        "infinite" => s.infinite,
+        "min" => s.min,
+        "max" => s.max,
+        "mean" => s.mean,
+        "std" => s.std(),
+        "variance" => s.variance(),
+        "rms" => s.rms(),
+    ))
 }
 
 /// One RMS per trace over its finite samples.
@@ -358,9 +359,5 @@ fn clip(
     let list = traces_of(&file, traces.as_ref())?;
     let b = self::budget(budget.as_ref())?;
     let src = &file.inner;
-    py.detach(|| {
-        let mut sink = FileSink::new(&path, sync);
-        ops::clip(src, &list, lo, hi, b, &mut sink)
-    })
-    .map_err(to_py)
+    with_sink(py, &path, sync, |s| ops::clip(src, &list, lo, hi, b, s))
 }

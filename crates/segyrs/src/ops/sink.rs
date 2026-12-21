@@ -1,7 +1,6 @@
-use crate::endian::Endian;
+use crate::endian::{self, Endian};
 use crate::error::Result;
 use crate::file::{File, ReadAt};
-use crate::ops::{header_len, put_u16, put_u32};
 use crate::sample::SampleFormat;
 
 /// Everything a writer needs before the first trace.
@@ -31,22 +30,14 @@ impl OutputSpec {
     /// The source file's headers, unchanged.
     pub fn from_file<R: ReadAt>(file: &File<R>) -> Result<Self> {
         let layout = file.layout();
-        let mut textual = vec![0u8; 3200];
-        file.reader().read_at(0, &mut textual)?;
-        let ext = (layout.data_start - 3600) as usize;
-        if ext > 0 {
-            let mut more = vec![0u8; ext];
-            file.reader().read_at(3600, &mut more)?;
-            textual.extend_from_slice(&more);
-        }
         Ok(Self {
-            textual,
+            textual: file.raw_textual_bytes()?,
             binary: file.binary_header_bytes().to_vec(),
             sample_format: file.format(),
             endian: file.endian(),
             n_samples: layout.n_samples,
             sample_interval_us: layout.sample_interval_us,
-            trace_header_len: header_len(file),
+            trace_header_len: layout.header_len(),
             n_traces: None,
         })
     }
@@ -61,17 +52,17 @@ impl OutputSpec {
     pub fn set_samples(&mut self, ns: u32) {
         self.n_samples = ns;
         let short = u16::try_from(ns).unwrap_or(0);
-        put_u16(&mut self.binary, 20, short, self.endian);
+        endian::put_u16(&mut self.binary, 20, short, self.endian);
         let rev2 = self.binary[300] >= 2;
-        let extended = crate::endian::u32_at(&self.binary, 68, self.endian);
+        let extended = endian::u32_at(&self.binary, 68, self.endian);
         if rev2 && (extended != 0 || ns > u32::from(u16::MAX)) {
-            put_u32(&mut self.binary, 68, ns, self.endian);
+            endian::put_u32(&mut self.binary, 68, ns, self.endian);
         }
     }
 
     /// Binary-header bytes 3229-3230, the trace-sorting code.
     pub fn set_sorting_code(&mut self, code: i16) {
-        put_u16(&mut self.binary, 28, code as u16, self.endian);
+        endian::put_i16(&mut self.binary, 28, code, self.endian);
     }
 }
 

@@ -23,13 +23,12 @@
 //! encoding with `/`, and the `bytes` codec, little endian, with no compressor.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
-use segyrs::{
-    apply_scalar, Axis, Error, File, GeometryKind, ReadAt, Result, SampleFormat, Samples,
-};
+use segyrs::{apply_scalar, Axis, Error, File, GeometryKind, ReadAt, Result, Samples};
 use serde_json::{json, Value};
 
 /// Where the store's keys go. Keys use `/` separators, relative to the root.
@@ -81,10 +80,9 @@ impl ObjectSink {
 impl Sink for ObjectSink {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
         use object_store::ObjectStoreExt;
-        let mut path = self.prefix.clone();
-        for part in key.split('/') {
-            path = path.join(part);
-        }
+        let path = key
+            .split('/')
+            .fold(self.prefix.clone(), |p, part| p.join(part));
         let store = std::sync::Arc::clone(&self.store);
         let payload = object_store::PutPayload::from(bytes.to_vec());
         crate::cloud::block_on(async move { store.put(&path, payload).await })?
@@ -131,15 +129,17 @@ pub fn export<R: ReadAt>(file: &File<R>, sink: &dyn Sink, opts: &ZarrOptions) ->
     let layout = file.layout();
     let ns = layout.n_samples as u64;
     let ntraces = layout.n_traces;
-    let (data_type, itemsize) = dtype_of(file.format());
+    let data_type = file.format().numpy_dtype();
+    let itemsize = itemsize(data_type).unwrap_or(1);
     let _ra = file.readahead();
     // The grid maps every trace by its header keys: an assumed geometry must hold.
     file.verify_geometry()?;
     let grid = Grid::of(file);
     let vertical = if opts.depth { "depth" } else { "time" };
 
-    let mut dims: Vec<String> = grid.dims.iter().map(|d| d.to_string()).collect();
-    dims.push(vertical.into());
+    let mut data_dims = grid.dims.clone();
+    data_dims.push(vertical);
+    let dims: Vec<String> = data_dims.iter().map(|d| d.to_string()).collect();
     let mut shape = grid.shape.clone();
     shape.push(ns);
     let chunks = match &opts.chunks {
@@ -177,22 +177,22 @@ pub fn export<R: ReadAt>(file: &File<R>, sink: &dyn Sink, opts: &ZarrOptions) ->
     put_json(sink, "zarr.json", &group)?;
 
     // Coordinates.
-    let grid_dims: Vec<&str> = grid.dims.to_vec();
     for (name, values) in grid.dims.iter().zip(&grid.labels) {
-        write_1d_i64(sink, name, values)?;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        write_1d(sink, name, values.len() as u64, "int64", json!({}), &bytes)?;
     }
     let step = f64::from(layout.sample_interval_us) / 1000.0;
-    let vert: Vec<f64> = (0..ns).map(|i| i as f64 * step).collect();
+    let vert: Vec<u8> = (0..ns)
+        .flat_map(|i| (i as f64 * step).to_le_bytes())
+        .collect();
     let units = if opts.depth { "" } else { "ms" };
-    write_array(
+    write_1d(
         sink,
         vertical,
-        &[ns],
-        &[ns.max(1)],
+        ns,
         "float64",
-        &[vertical],
         json!({ "units": units }),
-        |_| Some(vert.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        &vert,
     )?;
 
     // Mask and scaled CDP coordinates share the grid chunking of `data`.
@@ -208,36 +208,28 @@ pub fn export<R: ReadAt>(file: &File<R>, sink: &dyn Sink, opts: &ZarrOptions) ->
             cdp_y[cell] = apply_scalar(file.cdp_y()[t], file.scalco()[t]);
         }
     }
+    let f64_le = |v: &[f64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
     write_grid(sink, "trace_mask", &grid, gchunks, "bool", &mask, 1)?;
-    let bx: Vec<u8> = cdp_x.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let by: Vec<u8> = cdp_y.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_grid(sink, "cdp_x", &grid, gchunks, "float64", &bx, 8)?;
-    write_grid(sink, "cdp_y", &grid, gchunks, "float64", &by, 8)?;
+    write_grid(sink, "cdp_x", &grid, gchunks, "float64", &f64_le(&cdp_x), 8)?;
+    write_grid(sink, "cdp_y", &grid, gchunks, "float64", &f64_le(&cdp_y), 8)?;
 
     // Samples, one chunk per rayon task.
-    let mut data_dims = grid_dims.clone();
-    data_dims.push(vertical);
-    let counts: Vec<u64> = shape
-        .iter()
-        .zip(&chunks)
-        .map(|(n, c)| n.div_ceil(*c))
-        .collect();
+    let counts = chunk_counts(&shape, &chunks);
     let total: u64 = counts.iter().product();
     write_meta(
         sink,
         "data",
         &shape,
         &chunks,
-        &data_type,
+        data_type,
         &data_dims,
         json!({ "segy_sample_format": file.format().name() }),
     )?;
-    let written: Result<Vec<bool>> = (0..total)
+    let written: Vec<bool> = (0..total)
         .into_par_iter()
         .map(|linear| {
             let idx = unravel(linear, &counts);
-            let bytes = data_chunk(file, &grid, &shape, &chunks, &idx, itemsize)?;
-            match bytes {
+            match data_chunk(file, &grid, &shape, &chunks, &idx, itemsize)? {
                 Some(b) => {
                     sink.put(&chunk_key("data", &idx), &b)?;
                     Ok(true)
@@ -245,14 +237,13 @@ pub fn export<R: ReadAt>(file: &File<R>, sink: &dyn Sink, opts: &ZarrOptions) ->
                 None => Ok(false),
             }
         })
-        .collect();
-    let written = written?;
-    let n_written = written.iter().filter(|w| **w).count() as u64;
+        .collect::<Result<_>>()?;
+    let n_written = written.iter().filter(|&&w| w).count() as u64;
     Ok(Exported {
-        dims: data_dims.iter().map(|d| d.to_string()).collect(),
+        dims,
         shape,
         chunks,
-        data_type,
+        data_type: data_type.into(),
         chunks_written: n_written,
         chunks_missing: total - n_written,
     })
@@ -387,31 +378,18 @@ fn data_chunk<R: ReadAt>(
     let s1 = (s0 + chunks[gdims]).min(ns);
     let chunk_ns = chunks[gdims] as usize;
     let cell_chunk = &chunks[..gdims];
-    let n_cells: u64 = cell_chunk.iter().product();
+    let n_cells = cell_chunk.iter().product::<u64>() as usize;
     // (position in chunk, trace), in chunk C order.
     let mut wanted = Vec::new();
-    for local in 0..n_cells {
-        let lidx = unravel(local, cell_chunk);
-        let mut cell = 0u64;
-        let mut inside = true;
-        for d in 0..gdims {
-            let g = idx[d] * chunks[d] + lidx[d];
-            if g >= shape[d] {
-                inside = false;
-                break;
-            }
-            cell = cell * shape[d] + g;
+    for_each_chunk_cell(&shape[..gdims], cell_chunk, &idx[..gdims], |local, cell| {
+        if let Some(t) = grid.cell_trace[cell] {
+            wanted.push((local, t));
         }
-        if inside {
-            if let Some(t) = grid.cell_trace[cell as usize] {
-                wanted.push((local as usize, t));
-            }
-        }
-    }
+    });
     if wanted.is_empty() {
         return Ok(None);
     }
-    let mut out = vec![0u8; n_cells as usize * chunk_ns * itemsize];
+    let mut out = vec![0u8; n_cells * chunk_ns * itemsize];
     // Consecutive positions holding consecutive traces decode as one run.
     let mut i = 0;
     while i < wanted.len() {
@@ -437,38 +415,15 @@ fn data_chunk<R: ReadAt>(
 }
 
 fn le_bytes(s: &Samples) -> Vec<u8> {
-    fn le<T: Copy, const N: usize>(v: &[T], f: fn(T) -> [u8; N]) -> Vec<u8> {
-        v.iter().flat_map(|x| f(*x)).collect()
+    macro_rules! conv {
+        ($($var:ident),*) => {
+            match s {
+                Samples::U8(v) => v.clone(),
+                $(Samples::$var(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),)*
+            }
+        };
     }
-    match s {
-        Samples::I8(v) => le(v, i8::to_le_bytes),
-        Samples::U8(v) => v.clone(),
-        Samples::I16(v) => le(v, i16::to_le_bytes),
-        Samples::U16(v) => le(v, u16::to_le_bytes),
-        Samples::I32(v) => le(v, i32::to_le_bytes),
-        Samples::U32(v) => le(v, u32::to_le_bytes),
-        Samples::I64(v) => le(v, i64::to_le_bytes),
-        Samples::U64(v) => le(v, u64::to_le_bytes),
-        Samples::F32(v) => le(v, f32::to_le_bytes),
-        Samples::F64(v) => le(v, f64::to_le_bytes),
-    }
-}
-
-/// Zarr data type of the decoded samples, and its size.
-fn dtype_of(format: SampleFormat) -> (String, usize) {
-    let name = match format {
-        SampleFormat::IbmFloat32 | SampleFormat::IeeeFloat32 => "float32",
-        SampleFormat::IeeeFloat64 | SampleFormat::FixedGain => "float64",
-        SampleFormat::Int32 | SampleFormat::Int24 => "int32",
-        SampleFormat::Uint32 | SampleFormat::Uint24 => "uint32",
-        SampleFormat::Int16 => "int16",
-        SampleFormat::Uint16 => "uint16",
-        SampleFormat::Int64 => "int64",
-        SampleFormat::Uint64 => "uint64",
-        SampleFormat::Int8 => "int8",
-        SampleFormat::Uint8 => "uint8",
-    };
-    (name.into(), itemsize(name).unwrap_or(1))
+    conv!(I8, I16, U16, I32, U32, I64, U64, F32, F64)
 }
 
 fn itemsize(dtype: &str) -> Option<usize> {
@@ -489,6 +444,39 @@ fn fill_json(dtype: &str) -> Value {
     }
 }
 
+fn chunk_counts(shape: &[u64], chunks: &[u64]) -> Vec<u64> {
+    shape
+        .iter()
+        .zip(chunks)
+        .map(|(n, c)| n.div_ceil(*c))
+        .collect()
+}
+
+/// Visit every in-bounds `(local_cell, global_cell)` of chunk `idx` in C order.
+fn for_each_chunk_cell(
+    shape: &[u64],
+    chunks: &[u64],
+    idx: &[u64],
+    mut f: impl FnMut(usize, usize),
+) {
+    for local in 0..chunks.iter().product::<u64>() {
+        let lidx = unravel(local, chunks);
+        let mut global = 0u64;
+        let mut inside = true;
+        for d in 0..shape.len() {
+            let g = idx[d] * chunks[d] + lidx[d];
+            if g >= shape[d] {
+                inside = false;
+                break;
+            }
+            global = global * shape[d] + g;
+        }
+        if inside {
+            f(local as usize, global as usize);
+        }
+    }
+}
+
 fn unravel(mut linear: u64, counts: &[u64]) -> Vec<u64> {
     let mut idx = vec![0; counts.len()];
     for d in (0..counts.len()).rev() {
@@ -501,8 +489,7 @@ fn unravel(mut linear: u64, counts: &[u64]) -> Vec<u64> {
 fn chunk_key(name: &str, idx: &[u64]) -> String {
     let mut key = format!("{name}/c");
     for i in idx {
-        key.push('/');
-        key.push_str(&i.to_string());
+        let _ = write!(key, "/{i}");
     }
     key
 }
@@ -550,11 +537,7 @@ fn write_array(
     chunk: impl Fn(&[u64]) -> Option<Vec<u8>>,
 ) -> Result<()> {
     write_meta(sink, name, shape, chunks, dtype, dims, attributes)?;
-    let counts: Vec<u64> = shape
-        .iter()
-        .zip(chunks)
-        .map(|(n, c)| n.div_ceil(*c))
-        .collect();
+    let counts = chunk_counts(shape, chunks);
     for linear in 0..counts.iter().product::<u64>() {
         let idx = unravel(linear, &counts);
         if let Some(bytes) = chunk(&idx) {
@@ -564,17 +547,23 @@ fn write_array(
     Ok(())
 }
 
-fn write_1d_i64(sink: &dyn Sink, name: &str, values: &[i64]) -> Result<()> {
-    let n = values.len() as u64;
+fn write_1d(
+    sink: &dyn Sink,
+    name: &str,
+    len: u64,
+    dtype: &str,
+    attributes: Value,
+    bytes: &[u8],
+) -> Result<()> {
     write_array(
         sink,
         name,
-        &[n],
-        &[n.max(1)],
-        "int64",
+        &[len],
+        &[len.max(1)],
+        dtype,
         &[name],
-        json!({}),
-        |_| Some(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        attributes,
+        |_| Some(bytes.to_vec()),
     )
 }
 
@@ -589,38 +578,25 @@ fn write_grid(
     values: &[u8],
     width: usize,
 ) -> Result<()> {
-    let shape = &grid.shape;
-    let n_cells: u64 = chunks.iter().product();
+    let n_cells = chunks.iter().product::<u64>() as usize;
     write_array(
         sink,
         name,
-        shape,
+        &grid.shape,
         chunks,
         dtype,
         &grid.dims,
         json!({}),
         |idx| {
-            let mut out = vec![0u8; n_cells as usize * width];
+            let mut out = vec![0u8; n_cells * width];
             let mut any = false;
-            for local in 0..n_cells {
-                let lidx = unravel(local, chunks);
-                let mut cell = 0u64;
-                let mut inside = true;
-                for d in 0..shape.len() {
-                    let g = idx[d] * chunks[d] + lidx[d];
-                    if g >= shape[d] {
-                        inside = false;
-                        break;
-                    }
-                    cell = cell * shape[d] + g;
-                }
-                if inside && grid.cell_trace[cell as usize].is_some() {
+            for_each_chunk_cell(&grid.shape, chunks, idx, |local, cell| {
+                if grid.cell_trace[cell].is_some() {
                     any = true;
-                    let c = cell as usize * width;
-                    let l = local as usize * width;
-                    out[l..l + width].copy_from_slice(&values[c..c + width]);
+                    out[local * width..(local + 1) * width]
+                        .copy_from_slice(&values[cell * width..(cell + 1) * width]);
                 }
-            }
+            });
             any.then_some(out)
         },
     )
@@ -724,56 +700,44 @@ impl ZarrArray {
 
     /// The whole array, C order, little endian.
     pub fn read_all(&self) -> Result<Vec<u8>> {
-        let total: u64 = self.shape.iter().product();
-        let mut out = vec![0u8; total as usize * self.itemsize];
-        let counts: Vec<u64> = self
-            .shape
-            .iter()
-            .zip(&self.chunks)
-            .map(|(n, c)| n.div_ceil(*c))
-            .collect();
-        let rank = self.shape.len();
+        let w = self.itemsize;
+        let mut out = vec![0u8; self.shape.iter().product::<u64>() as usize * w];
+        let counts = chunk_counts(&self.shape, &self.chunks);
         for linear in 0..counts.iter().product::<u64>() {
             let idx = unravel(linear, &counts);
             let chunk = self.read_chunk(&idx)?;
-            for local in 0..self.chunks.iter().product::<u64>() {
-                let lidx = unravel(local, &self.chunks);
-                let mut flat = 0u64;
-                let mut inside = true;
-                for d in 0..rank {
-                    let g = idx[d] * self.chunks[d] + lidx[d];
-                    if g >= self.shape[d] {
-                        inside = false;
-                        break;
-                    }
-                    flat = flat * self.shape[d] + g;
-                }
-                if inside {
-                    let w = self.itemsize;
-                    let (s, l) = (flat as usize * w, local as usize * w);
-                    out[s..s + w].copy_from_slice(&chunk[l..l + w]);
-                }
-            }
+            for_each_chunk_cell(&self.shape, &self.chunks, &idx, |local, flat| {
+                out[flat * w..(flat + 1) * w].copy_from_slice(&chunk[local * w..(local + 1) * w]);
+            });
         }
         Ok(out)
     }
 }
 
 fn fill_bytes(dtype: &str, v: &Value) -> Option<Vec<u8>> {
-    Some(match dtype {
-        "bool" => vec![u8::from(v.as_bool()?)],
-        "int8" => (v.as_i64()? as i8).to_le_bytes().to_vec(),
-        "uint8" => vec![v.as_u64()? as u8],
-        "int16" => (v.as_i64()? as i16).to_le_bytes().to_vec(),
-        "uint16" => (v.as_u64()? as u16).to_le_bytes().to_vec(),
-        "int32" => (v.as_i64()? as i32).to_le_bytes().to_vec(),
-        "uint32" => (v.as_u64()? as u32).to_le_bytes().to_vec(),
-        "int64" => v.as_i64()?.to_le_bytes().to_vec(),
-        "uint64" => v.as_u64()?.to_le_bytes().to_vec(),
-        "float32" => (float_fill(v)? as f32).to_le_bytes().to_vec(),
-        "float64" => float_fill(v)?.to_le_bytes().to_vec(),
-        _ => return None,
-    })
+    macro_rules! cases {
+        ($($name:literal => $expr:expr),* $(,)?) => {
+            match dtype {
+                $($name => Some($expr.to_le_bytes().to_vec()),)*
+                _ => None,
+            }
+        };
+    }
+    if dtype == "bool" {
+        return Some(vec![u8::from(v.as_bool()?)]);
+    }
+    cases!(
+        "int8" => v.as_i64()? as i8,
+        "uint8" => v.as_u64()? as u8,
+        "int16" => v.as_i64()? as i16,
+        "uint16" => v.as_u64()? as u16,
+        "int32" => v.as_i64()? as i32,
+        "uint32" => v.as_u64()? as u32,
+        "int64" => v.as_i64()?,
+        "uint64" => v.as_u64()?,
+        "float32" => float_fill(v)? as f32,
+        "float64" => float_fill(v)?,
+    )
 }
 
 fn float_fill(v: &Value) -> Option<f64> {

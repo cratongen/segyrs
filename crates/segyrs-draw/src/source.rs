@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use memmap2::Mmap;
-use segyrs::{apply_scalar, ibm_to_f32, Endian, File, Gain, OpenOptions, ReadAt, SampleFormat};
+use segyrs::{
+    apply_scalar, decode_into, Endian, File, Gain, OpenOptions, ReadAt, SampleFormat, SamplesMut,
+};
 
 use crate::{Error, Result};
 
@@ -104,17 +106,38 @@ impl MapReader {
 impl ReadAt for MapReader {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> segyrs::Result<()> {
         let data = self.bytes();
-        let start = usize::try_from(offset).ok();
-        let end = start.and_then(|s| s.checked_add(buf.len()));
-        match (start, end) {
-            (Some(s), Some(e)) if e <= data.len() => {
-                buf.copy_from_slice(&data[s..e]);
+        match usize::try_from(offset)
+            .ok()
+            .and_then(|s| data.get(s..s.checked_add(buf.len())?))
+        {
+            Some(src) => {
+                buf.copy_from_slice(src);
                 Ok(())
             }
-            _ => Err(segyrs::Error::Io(std::io::Error::new(
+            None => Err(segyrs::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "read past end of file",
             ))),
+        }
+    }
+}
+
+fn swap_pairs(bytes: &mut [u8]) {
+    for pair in bytes.chunks_exact_mut(2) {
+        pair.swap(0, 1);
+    }
+}
+
+pub(crate) enum DecodeOut<'a> {
+    F32(&'a mut [f32]),
+    F64(&'a mut [f64]),
+}
+
+impl DecodeOut<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len(),
+            Self::F64(v) => v.len(),
         }
     }
 }
@@ -132,14 +155,7 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    /// Byte range of samples `s` of trace `t`, relative to the file start.
-    pub fn byte_range(&self, t: u32, s: Range<usize>) -> Range<u64> {
-        let w = self.format.width() as u64;
-        let base = self.data_start + u64::from(t) * self.stride + self.header_len;
-        base + s.start as u64 * w..base + s.end as u64 * w
-    }
-
-    /// Read samples `s` of trace `t` and decode them to f32 into `out`.
+    /// Read samples `s` of trace `t` and decode them into `out`.
     ///
     /// Only those bytes are read, except for pairwise byte order with an odd
     /// sample width, where the read is widened to the enclosing byte pairs.
@@ -149,7 +165,7 @@ impl Decoder {
         t: u32,
         s: Range<usize>,
         buf: &mut Vec<u8>,
-        out: &mut [f32],
+        out: DecodeOut<'_>,
     ) -> Result<()> {
         debug_assert_eq!(out.len(), s.len());
         if s.is_empty() {
@@ -169,11 +185,7 @@ impl Decoder {
             };
             buf.resize(hi - lo, 0);
             reader.read_at(base + lo as u64, buf)?;
-            let mut i = 0;
-            while i + 1 < buf.len() {
-                buf.swap(i, i + 1);
-                i += 2;
-            }
+            swap_pairs(buf);
             let skip = rel.start - lo;
             decode(
                 &buf[skip..skip + rel.len()],
@@ -190,76 +202,53 @@ impl Decoder {
     }
 }
 
-/// Decode raw sample bytes to f32 display values.
-///
-/// The view value is f32. int32, int64, uint32, uint64 and float64 samples
-/// that f32 cannot hold are rounded here, and only here.
+/// Decode raw sample bytes via `segyrs::decode_into` to display (`f32`) or
+/// exact readout (`f64`) values.
 pub(crate) fn decode(
     bytes: &[u8],
     format: SampleFormat,
     endian: Endian,
     gain: Option<Gain>,
-    out: &mut [f32],
+    out: DecodeOut<'_>,
 ) -> Result<()> {
-    fn each<const N: usize>(
-        bytes: &[u8],
-        endian: Endian,
-        out: &mut [f32],
-        f: impl Fn([u8; N]) -> f32,
-    ) {
-        // Normalise every word to big-endian byte order, then convert.
-        for (o, c) in out.iter_mut().zip(bytes.chunks_exact(N)) {
-            let mut b: [u8; N] = c.try_into().expect("chunk width");
-            match endian {
-                Endian::Big => {}
-                Endian::Little => b.reverse(),
-                Endian::Pair => {
-                    let mut i = 0;
-                    while i + 1 < N {
-                        b.swap(i, i + 1);
-                        i += 2;
-                    }
-                }
-            }
-            *o = f(b);
-        }
+    if format == SampleFormat::FixedGain && gain.is_none() {
+        return Err(Error::Core(segyrs::Error::Format4NeedsGain));
     }
-    match format {
-        SampleFormat::IbmFloat32 => {
-            each::<4>(bytes, endian, out, |b| ibm_to_f32(u32::from_be_bytes(b)))
+    macro_rules! via {
+        ($var:ident, $ty:ty, $out:expr) => {{
+            let mut tmp = vec![<$ty>::default(); $out.len()];
+            decode_into(bytes, format, endian, gain, SamplesMut::$var(&mut tmp));
+            match $out {
+                DecodeOut::F32(dst) => dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = v as f32),
+                DecodeOut::F64(dst) => dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = v as f64),
+            }
+        }};
+    }
+    match (format, out) {
+        (SampleFormat::IbmFloat32 | SampleFormat::IeeeFloat32, DecodeOut::F32(dst)) => {
+            decode_into(bytes, format, endian, gain, SamplesMut::F32(dst));
         }
-        SampleFormat::IeeeFloat32 => each::<4>(bytes, endian, out, f32::from_be_bytes),
-        SampleFormat::IeeeFloat64 => {
-            each::<8>(bytes, endian, out, |b| f64::from_be_bytes(b) as f32)
+        (SampleFormat::IeeeFloat64 | SampleFormat::FixedGain, DecodeOut::F64(dst)) => {
+            decode_into(bytes, format, endian, gain, SamplesMut::F64(dst));
         }
-        SampleFormat::Int32 => each::<4>(bytes, endian, out, |b| i32::from_be_bytes(b) as f32),
-        SampleFormat::Uint32 => each::<4>(bytes, endian, out, |b| u32::from_be_bytes(b) as f32),
-        SampleFormat::Int16 => each::<2>(bytes, endian, out, |b| f32::from(i16::from_be_bytes(b))),
-        SampleFormat::Uint16 => each::<2>(bytes, endian, out, |b| f32::from(u16::from_be_bytes(b))),
-        SampleFormat::Int64 => each::<8>(bytes, endian, out, |b| i64::from_be_bytes(b) as f32),
-        SampleFormat::Uint64 => each::<8>(bytes, endian, out, |b| u64::from_be_bytes(b) as f32),
-        SampleFormat::Int8 => each::<1>(bytes, endian, out, |b| f32::from(b[0] as i8)),
-        SampleFormat::Uint8 => each::<1>(bytes, endian, out, |b| f32::from(b[0])),
-        SampleFormat::Int24 => each::<3>(bytes, endian, out, |b| {
-            let u = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-            ((u << 8) as i32 >> 8) as f32
-        }),
-        SampleFormat::Uint24 => each::<3>(bytes, endian, out, |b| {
-            ((u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2])) as f32
-        }),
-        SampleFormat::FixedGain => {
-            let gain = gain.ok_or(Error::Core(segyrs::Error::Format4NeedsGain))?;
-            each::<4>(bytes, endian, out, |b| {
-                let g = i32::from(b[1]);
-                let exp = match gain {
-                    Gain::Rev0 => g,
-                    Gain::Rev2 => -g,
-                };
-                let mag = f64::from((u16::from(b[2] & 0x7f) << 8) | u16::from(b[3]));
-                let sign = if b[2] & 0x80 == 0 { 1.0 } else { -1.0 };
-                (sign * mag * 2f64.powi(exp)) as f32
-            })
+        (SampleFormat::IbmFloat32 | SampleFormat::IeeeFloat32, DecodeOut::F64(dst)) => {
+            let mut tmp = vec![0f32; dst.len()];
+            decode_into(bytes, format, endian, gain, SamplesMut::F32(&mut tmp));
+            dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = f64::from(v));
         }
+        (SampleFormat::IeeeFloat64 | SampleFormat::FixedGain, DecodeOut::F32(dst)) => {
+            let mut tmp = vec![0f64; dst.len()];
+            decode_into(bytes, format, endian, gain, SamplesMut::F64(&mut tmp));
+            dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = v as f32);
+        }
+        (SampleFormat::Int32 | SampleFormat::Int24, out) => via!(I32, i32, out),
+        (SampleFormat::Uint32 | SampleFormat::Uint24, out) => via!(U32, u32, out),
+        (SampleFormat::Int16, out) => via!(I16, i16, out),
+        (SampleFormat::Uint16, out) => via!(U16, u16, out),
+        (SampleFormat::Int64, out) => via!(I64, i64, out),
+        (SampleFormat::Uint64, out) => via!(U64, u64, out),
+        (SampleFormat::Int8, out) => via!(I8, i8, out),
+        (SampleFormat::Uint8, out) => via!(U8, u8, out),
     }
     Ok(())
 }
@@ -280,11 +269,6 @@ pub struct Source<R: ReadAt + 'static = MapReader> {
     /// Coordinate of every position along each dim, in drawing units
     /// (line numbers, offsets, trace numbers, milliseconds).
     pub(crate) coords: Vec<Arc<[f64]>>,
-    /// Header label at each position of each horizontal grid dim, in `dims`
-    /// order. A cell's trace comes from the core's `(inline, crossline)` index
-    /// ([`File::trace_index`]), the one source of truth for label lookups.
-    /// Empty for a `(trace, vertical)` volume, where the trace is the position.
-    grid: Vec<Vec<i32>>,
     pub(crate) decoder: Decoder,
     delay_us: i64,
     interval_us: i64,
@@ -311,12 +295,11 @@ impl<R: ReadAt + 'static> Source<R> {
     /// 0's header for the recording delay.
     pub fn from_file(file: impl Deref<Target = File<R>> + Send + Sync + 'static) -> Result<Self> {
         let file: FileOwner<R> = Arc::new(file);
-        let layout = file.layout().clone();
-        let header_len = 240 * (1 + u64::from(layout.extra_trace_header_blocks));
+        let layout = file.layout();
         let decoder = Decoder {
             data_start: layout.data_start,
             stride: file.stride(),
-            header_len,
+            header_len: 240 * (1 + u64::from(layout.extra_trace_header_blocks)),
             ns: layout.n_samples as usize,
             format: file.format(),
             endian: file.endian(),
@@ -325,19 +308,13 @@ impl<R: ReadAt + 'static> Source<R> {
         let (delay_us, interval_us) = vertical_axis(&*file)?;
         // Planes are cut by the grid labels: an assumed grid must hold for every trace.
         file.verify_geometry()?;
-        let geometry = file.geometry();
+        let g = file.geometry();
         let n = layout.n_traces as usize;
-        let mut dims = Vec::new();
-        let mut coords: Vec<Arc<[f64]>> = Vec::new();
-        let mut grid = Vec::new();
-        if geometry.kind.is_grid() {
-            let mut axes: Vec<(Dim, &[i32])> = vec![
-                (Dim::Inline, &geometry.inlines),
-                (Dim::Crossline, &geometry.crosslines),
-            ];
-            let plane = geometry.inlines.len() * geometry.crosslines.len();
-            if geometry.offsets.len() > 1 && plane != n {
-                axes.push((Dim::Offset, &geometry.offsets));
+        let (mut dims, mut coords): (Vec<Dim>, Vec<Arc<[f64]>>) = if g.kind.is_grid() {
+            let mut axes: Vec<(Dim, &[i32])> =
+                vec![(Dim::Inline, &g.inlines), (Dim::Crossline, &g.crosslines)];
+            if g.offsets.len() > 1 && g.inlines.len() * g.crosslines.len() != n {
+                axes.push((Dim::Offset, &g.offsets));
             }
             let cells: usize = axes.iter().map(|(_, l)| l.len()).product();
             if cells != n {
@@ -347,15 +324,15 @@ impl<R: ReadAt + 'static> Source<R> {
             }
             // Build the core index now, on rayon, so the first plane does not pay for it.
             file.trace_index();
-            for (dim, labels) in &axes {
-                dims.push(*dim);
-                coords.push(labels.iter().map(|v| f64::from(*v)).collect());
-                grid.push(labels.to_vec());
-            }
+            (
+                axes.iter().map(|(d, _)| *d).collect(),
+                axes.iter()
+                    .map(|(_, l)| l.iter().map(|v| f64::from(*v)).collect())
+                    .collect(),
+            )
         } else {
-            dims.push(Dim::Trace);
-            coords.push((0..n).map(|t| t as f64).collect());
-        }
+            (vec![Dim::Trace], vec![(0..n).map(|t| t as f64).collect()])
+        };
         dims.push(Dim::Time);
         coords.push(
             (0..decoder.ns)
@@ -366,7 +343,6 @@ impl<R: ReadAt + 'static> Source<R> {
             file,
             dims,
             coords,
-            grid,
             decoder,
             delay_us,
             interval_us,
@@ -434,23 +410,24 @@ impl<R: ReadAt + 'static> Source<R> {
     /// `(inline, crossline)` index; on a pre-stack grid the offset picks one of
     /// that pair's traces.
     pub(crate) fn trace_at(&self, pos: &[usize]) -> u32 {
-        if self.grid.is_empty() {
+        if self.dims[0] == Dim::Trace {
             return pos[0] as u32;
         }
-        let file = &self.file;
-        let Some(hits) = file
+        let g = self.file.geometry();
+        let Some(hits) = self
+            .file
             .trace_index()
-            .get(self.grid[0][pos[0]], self.grid[1][pos[1]])
+            .get(g.inlines[pos[0]], g.crosslines[pos[1]])
         else {
             return u32::MAX;
         };
-        match self.grid.get(2) {
+        match pos.get(2) {
             None => hits.first().copied().unwrap_or(u32::MAX),
-            Some(offsets) => {
-                let want = offsets[pos[2]];
+            Some(&k) => {
+                let want = g.offsets[k];
                 hits.iter()
                     .copied()
-                    .find(|t| file.offset()[*t as usize] == want)
+                    .find(|&t| self.file.offset()[t as usize] == want)
                     .unwrap_or(u32::MAX)
             }
         }
@@ -459,42 +436,23 @@ impl<R: ReadAt + 'static> Source<R> {
     /// Exact file value of one sample, for a cursor readout of formats that
     /// f32 cannot hold. Reads one sample.
     pub fn sample_f64(&self, trace: u32, sample: usize) -> Result<f64> {
-        let d = &self.decoder;
-        if trace as u64 >= self.file.layout().n_traces || sample >= d.ns {
+        let n = self.file.layout().n_traces;
+        if u64::from(trace) >= n || sample >= self.decoder.ns {
             return Err(Error::Index {
                 dim: Dim::Trace,
                 index: trace as usize,
-                len: self.file.layout().n_traces as usize,
+                len: n as usize,
             });
         }
-        let w = d.format.width();
-        let mut raw = vec![0u8; w];
-        let r = d.byte_range(trace, sample..sample + 1);
-        let exact = matches!(
-            d.format,
-            SampleFormat::Int32
-                | SampleFormat::Uint32
-                | SampleFormat::Int64
-                | SampleFormat::Uint64
-                | SampleFormat::IeeeFloat64
-        ) && d.endian != Endian::Pair;
-        if !exact {
-            let mut buf = Vec::new();
-            let mut out = [0f32];
-            d.read(self.reader(), trace, sample..sample + 1, &mut buf, &mut out)?;
-            return Ok(f64::from(out[0]));
-        }
-        self.reader().read_at(r.start, &mut raw)?;
-        if d.endian == Endian::Little {
-            raw.reverse();
-        }
-        Ok(match d.format {
-            SampleFormat::Int32 => f64::from(i32::from_be_bytes(raw[..4].try_into().unwrap())),
-            SampleFormat::Uint32 => f64::from(u32::from_be_bytes(raw[..4].try_into().unwrap())),
-            SampleFormat::Int64 => i64::from_be_bytes(raw[..8].try_into().unwrap()) as f64,
-            SampleFormat::Uint64 => u64::from_be_bytes(raw[..8].try_into().unwrap()) as f64,
-            _ => f64::from_be_bytes(raw[..8].try_into().unwrap()),
-        })
+        let mut out = [0f64];
+        self.decoder.read(
+            self.reader(),
+            trace,
+            sample..sample + 1,
+            &mut Vec::new(),
+            DecodeOut::F64(&mut out),
+        )?;
+        Ok(out[0])
     }
 }
 
@@ -508,17 +466,16 @@ fn vertical_axis<R: ReadAt>(file: &File<R>) -> Result<(i64, i64)> {
     if file.layout().n_traces == 0 {
         return Ok((0, interval));
     }
-    let header = file.header_bytes(0)?;
+    let h = file.header_bytes(0)?;
     let word = |off: usize| {
-        let b = [header[off], header[off + 1]];
-        match file.endian() {
-            Endian::Big => i16::from_be_bytes(b),
-            Endian::Little | Endian::Pair => i16::from_le_bytes(b),
+        let b = [h[off], h[off + 1]];
+        if file.endian() == Endian::Big {
+            i16::from_be_bytes(b)
+        } else {
+            i16::from_le_bytes(b)
         }
     };
-    let delay_ms = word(108);
-    let scalar = word(214);
-    let ms = apply_scalar(i32::from(delay_ms), scalar);
+    let ms = apply_scalar(i32::from(word(108)), word(214));
     Ok(((ms * 1000.0).round() as i64, interval))
 }
 
@@ -536,33 +493,21 @@ mod tests {
         }
     }
 
-    fn pair_swapped(big: &[u8]) -> Vec<u8> {
-        let mut v = big.to_vec();
-        let mut i = 0;
-        while i + 1 < v.len() {
-            v.swap(i, i + 1);
-            i += 2;
-        }
-        v
-    }
-
     /// Pairwise order with an odd sample width: every window, at every odd or
     /// even byte start, decodes like the whole trace does.
     #[test]
     fn pairwise_odd_width_windows_match_whole_trace() {
         for (format, w) in [(SampleFormat::Int8, 1usize), (SampleFormat::Int24, 3)] {
             let ns = 7usize;
-            let mut big = Vec::new();
             let step = if w == 1 { 20 } else { 100_000 };
             let want: Vec<f32> = (0..ns as i32).map(|i| ((i - 3) * step) as f32).collect();
+            let mut body = Vec::new();
             for v in &want {
-                let v = *v as i32;
-                let b = v.to_be_bytes();
-                big.extend_from_slice(&b[4 - w..]);
+                body.extend_from_slice(&(*v as i32).to_be_bytes()[4 - w..]);
             }
-            let header = vec![0u8; 240];
-            let mut file = header.clone();
-            file.extend(pair_swapped(&big));
+            swap_pairs(&mut body);
+            let mut file = vec![0u8; 240];
+            file.extend(body);
             let d = Decoder {
                 data_start: 0,
                 stride: 240 + (ns * w) as u64,
@@ -577,7 +522,8 @@ mod tests {
             for a in 0..ns {
                 for b in a + 1..=ns {
                     let mut out = vec![0f32; b - a];
-                    d.read(&reader, 0, a..b, &mut buf, &mut out).unwrap();
+                    d.read(&reader, 0, a..b, &mut buf, DecodeOut::F32(&mut out))
+                        .unwrap();
                     assert_eq!(out, want[a..b], "{format:?} window {a}..{b}");
                 }
             }
@@ -589,23 +535,16 @@ mod tests {
         // gain byte 3, magnitude 5, negative.
         let raw = [0u8, 3, 0x80, 5];
         let mut out = [0f32];
-        decode(
-            &raw,
-            SampleFormat::FixedGain,
-            Endian::Big,
-            Some(Gain::Rev0),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(out[0], -40.0);
-        decode(
-            &raw,
-            SampleFormat::FixedGain,
-            Endian::Big,
-            Some(Gain::Rev2),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(out[0], -0.625);
+        for (gain, want) in [(Gain::Rev0, -40.0), (Gain::Rev2, -0.625)] {
+            decode(
+                &raw,
+                SampleFormat::FixedGain,
+                Endian::Big,
+                Some(gain),
+                DecodeOut::F32(&mut out),
+            )
+            .unwrap();
+            assert_eq!(out[0], want);
+        }
     }
 }

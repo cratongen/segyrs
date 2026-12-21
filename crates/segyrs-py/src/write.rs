@@ -7,34 +7,24 @@
 use std::path::PathBuf;
 
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use segyrs::bridge;
 use segyrs::write::{self as w, HeaderValues, NewFile, Overlay, SampleData, Scalars, WriteOptions};
-use segyrs::{Endian, HeaderField, SampleFormat, TextEncoding};
+use segyrs::{HeaderField, TextEncoding};
 
 use crate::{header_dtype, to_py, File};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Editor>()?;
-    m.add_function(wrap_pyfunction!(create, m)?)?;
-    m.add_function(wrap_pyfunction!(write_from, m)?)?;
-    m.add_function(wrap_pyfunction!(validate, m)?)?;
+    add_fns!(m, create, write_from, validate);
     Ok(())
 }
 
-pub(crate) fn parse_format(s: &str) -> PyResult<SampleFormat> {
-    SampleFormat::parse(s)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown sample_format {s:?}")))
-}
-
-pub(crate) fn parse_endian(s: &str) -> PyResult<Endian> {
-    Endian::parse(s).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "endian {s:?} is not \"big\", \"little\", or \"pairwise\""
-        ))
-    })
+fn value_err(e: segyrs::Error) -> PyErr {
+    PyValueError::new_err(bridge::python_error(&e).1)
 }
 
 /// Trace numbers from an int64 array, checked against `n`.
@@ -44,7 +34,7 @@ pub(crate) fn trace_list(traces: &PyReadonlyArray1<'_, i64>, n: u64) -> PyResult
         .iter()
         .map(|&t| {
             if t < 0 || t as u64 >= n {
-                Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                Err(PyIndexError::new_err(format!(
                     "trace {t} is outside 0..{n}"
                 )))
             } else {
@@ -114,66 +104,43 @@ fn overlays<'a>(held: &'a [HeldOverlay<'_>]) -> PyResult<Vec<Overlay<'a>>> {
     held.iter().map(HeldOverlay::overlay).collect()
 }
 
-/// A 2D C-contiguous sample array of any numeric dtype, borrowed.
-pub(crate) enum Held2<'py> {
-    I8(PyReadonlyArray2<'py, i8>),
-    U8(PyReadonlyArray2<'py, u8>),
-    I16(PyReadonlyArray2<'py, i16>),
-    U16(PyReadonlyArray2<'py, u16>),
-    I32(PyReadonlyArray2<'py, i32>),
-    U32(PyReadonlyArray2<'py, u32>),
-    I64(PyReadonlyArray2<'py, i64>),
-    U64(PyReadonlyArray2<'py, u64>),
-    F32(PyReadonlyArray2<'py, f32>),
-    F64(PyReadonlyArray2<'py, f64>),
-}
-
-impl<'py> Held2<'py> {
-    pub(crate) fn new(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
-        macro_rules! try_as {
-            ($($v:ident: $t:ty),*) => {
-                $(if let Ok(a) = obj.extract::<PyReadonlyArray2<'py, $t>>() {
-                    return Ok(Self::$v(a));
-                })*
-            };
+macro_rules! held2 {
+    ($($var:ident : $ty:ty),* $(,)?) => {
+        /// A 2D C-contiguous sample array of any numeric dtype, borrowed.
+        pub(crate) enum Held2<'py> {
+            $($var(PyReadonlyArray2<'py, $ty>),)*
         }
-        try_as!(F32: f32, F64: f64, I16: i16, I32: i32, I8: i8, U8: u8, U16: u16, U32: u32, I64: i64, U64: u64);
-        Err(PyValueError::new_err(
-            "samples must be a 2D numpy array of an integer or float dtype",
-        ))
-    }
 
-    pub(crate) fn shape(&self) -> (usize, usize) {
-        let s = match self {
-            Self::I8(a) => a.shape(),
-            Self::U8(a) => a.shape(),
-            Self::I16(a) => a.shape(),
-            Self::U16(a) => a.shape(),
-            Self::I32(a) => a.shape(),
-            Self::U32(a) => a.shape(),
-            Self::I64(a) => a.shape(),
-            Self::U64(a) => a.shape(),
-            Self::F32(a) => a.shape(),
-            Self::F64(a) => a.shape(),
-        };
-        (s[0], s[1])
-    }
+        impl<'py> Held2<'py> {
+            pub(crate) fn new(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+                $(if let Ok(a) = obj.extract::<PyReadonlyArray2<'py, $ty>>() {
+                    return Ok(Self::$var(a));
+                })*
+                Err(PyValueError::new_err(
+                    "samples must be a 2D numpy array of an integer or float dtype",
+                ))
+            }
 
-    pub(crate) fn data(&self) -> PyResult<SampleData<'_>> {
-        Ok(match self {
-            Self::I8(a) => SampleData::I8(a.as_slice()?),
-            Self::U8(a) => SampleData::U8(a.as_slice()?),
-            Self::I16(a) => SampleData::I16(a.as_slice()?),
-            Self::U16(a) => SampleData::U16(a.as_slice()?),
-            Self::I32(a) => SampleData::I32(a.as_slice()?),
-            Self::U32(a) => SampleData::U32(a.as_slice()?),
-            Self::I64(a) => SampleData::I64(a.as_slice()?),
-            Self::U64(a) => SampleData::U64(a.as_slice()?),
-            Self::F32(a) => SampleData::F32(a.as_slice()?),
-            Self::F64(a) => SampleData::F64(a.as_slice()?),
-        })
-    }
+            pub(crate) fn shape(&self) -> (usize, usize) {
+                let s = match self {
+                    $(Self::$var(a) => a.shape(),)*
+                };
+                (s[0], s[1])
+            }
+
+            pub(crate) fn data(&self) -> PyResult<SampleData<'_>> {
+                Ok(match self {
+                    $(Self::$var(a) => SampleData::$var(a.as_slice()?),)*
+                })
+            }
+        }
+    };
 }
+
+held2!(
+    F32: f32, F64: f64, I16: i16, I32: i32, I8: i8,
+    U8: u8, U16: u16, U32: u32, I64: i64, U64: u64,
+);
 
 /// Write a new file from a `(traces, samples)` array and header overlays.
 #[pyfunction]
@@ -193,8 +160,11 @@ fn create(
     text: Option<Vec<String>>,
     sync: bool,
 ) -> PyResult<u64> {
-    let format = parse_format(sample_format)?;
-    let endian = endian.map(parse_endian).transpose()?;
+    let format = bridge::parse_format(sample_format).map_err(value_err)?;
+    let endian = endian
+        .map(bridge::parse_endian)
+        .transpose()
+        .map_err(value_err)?;
     let held = Held2::new(&samples)?;
     let (rows, cols) = held.shape();
     let ns = u32::try_from(cols)
@@ -255,8 +225,14 @@ fn write_from(
     }
     spec.overlays = self::overlays(&held_overlays)?;
     let options = WriteOptions {
-        sample_format: sample_format.map(parse_format).transpose()?,
-        endian: endian.map(parse_endian).transpose()?,
+        sample_format: sample_format
+            .map(bridge::parse_format)
+            .transpose()
+            .map_err(value_err)?,
+        endian: endian
+            .map(bridge::parse_endian)
+            .transpose()
+            .map_err(value_err)?,
         sync,
         ..WriteOptions::default()
     };
@@ -267,22 +243,20 @@ fn write_from(
 /// Check the file's structure. Returns its layout, or raises `ValidationError`.
 #[pyfunction]
 fn validate<'py>(py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyDict>> {
-    let layout = py.detach(|| w::validate(&path)).map_err(to_py)?;
-    let d = PyDict::new(py);
-    d.set_item("revision", layout.revision.as_str())?;
-    d.set_item("sample_format", layout.sample_format.name())?;
-    d.set_item("binary_format_code", layout.binary_format_code)?;
-    d.set_item("endian", layout.source_endian.as_str())?;
-    d.set_item("n_traces", layout.n_traces)?;
-    d.set_item("n_samples", layout.n_samples)?;
-    d.set_item("sample_interval_us", layout.sample_interval_us)?;
-    d.set_item("extended_textual_blocks", layout.extended_textual_blocks)?;
-    d.set_item(
-        "extra_trace_header_blocks",
-        layout.extra_trace_header_blocks,
-    )?;
-    d.set_item("data_start", layout.data_start)?;
-    Ok(d)
+    let l = py.detach(|| w::validate(&path)).map_err(to_py)?;
+    Ok(py_dict!(
+        py,
+        "revision" => l.revision.as_str(),
+        "sample_format" => l.sample_format.name(),
+        "binary_format_code" => l.binary_format_code,
+        "endian" => l.source_endian.as_str(),
+        "n_traces" => l.n_traces,
+        "n_samples" => l.n_samples,
+        "sample_interval_us" => l.sample_interval_us,
+        "extended_textual_blocks" => l.extended_textual_blocks,
+        "extra_trace_header_blocks" => l.extra_trace_header_blocks,
+        "data_start" => l.data_start,
+    ))
 }
 
 /// In-place edits of one file. The Python `segyrs.edit` wraps it.

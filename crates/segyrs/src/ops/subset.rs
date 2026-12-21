@@ -3,10 +3,7 @@ use std::ops::Range;
 use crate::endian::{self, Endian};
 use crate::error::Result;
 use crate::file::{File, ReadAt};
-use crate::ops::{
-    check_traces, header_len, invalid, odd_pairwise, put_i16, put_u16, stream, trace_offset,
-    Budget, OutputSpec, TraceSink,
-};
+use crate::ops::{check_traces, invalid, odd_pairwise, stream, Budget, OutputSpec, TraceSink};
 
 /// Header byte offsets (0-based) this module rewrites.
 const DELAY: usize = 108;
@@ -54,19 +51,20 @@ pub fn crop<R: ReadAt, S: TraceSink + Send>(
             "a sample crop of a pairwise file with an odd sample width is not supported",
         ));
     }
-    let hl = header_len(file);
+    let layout = file.layout();
+    let hl = layout.header_len();
     let w = file.format().width();
     let kept = window.end - window.start;
     let out_len = hl + kept * w;
     let endian = file.endian();
-    let dt_us = i64::from(file.layout().sample_interval_us);
+    let dt_us = i64::from(layout.sample_interval_us);
     let shift_us = window.start as i64 * dt_us;
     let mut spec = OutputSpec::from_file(file)?;
     spec.set_samples(kept as u32);
     spec.n_traces = Some(traces.len() as u64);
     sink.begin(&spec)?;
     stream(traces.len(), out_len, hl, budget, sink, |i, out| {
-        let off = trace_offset(file, traces[i]);
+        let off = layout.trace_offset(traces[i]);
         if !cut {
             file.reader().read_at(off, out)?;
         } else {
@@ -74,7 +72,7 @@ pub fn crop<R: ReadAt, S: TraceSink + Send>(
             file.reader().read_at(off, head)?;
             let at = off + hl as u64 + (window.start * w) as u64;
             file.reader().read_at(at, body)?;
-            put_u16(head, NS, u16::try_from(kept).unwrap_or(0), endian);
+            endian::put_u16(head, NS, u16::try_from(kept).unwrap_or(0), endian);
         }
         if cut || crop.rezero_time {
             move_delay(&mut out[..hl], endian, shift_us, crop.rezero_time)?;
@@ -95,7 +93,7 @@ fn move_delay(head: &mut [u8], endian: Endian, shift_us: i64, rezero: bool) -> R
     let raw = endian::i16_at(head, DELAY, endian);
     let scalar = endian::i16_at(head, TIME_SCALAR, endian);
     if rezero {
-        put_i16(head, DELAY, 0, endian);
+        endian::put_i16(head, DELAY, 0, endian);
         return Ok(());
     }
     if shift_us == 0 {
@@ -119,9 +117,9 @@ fn move_delay(head: &mut [u8], endian: Endian, shift_us: i64, rezero: bool) -> R
         let Ok(value) = i16::try_from(top / bottom) else {
             continue;
         };
-        put_i16(head, DELAY, value, endian);
+        endian::put_i16(head, DELAY, value, endian);
         if cand != current {
-            put_i16(head, TIME_SCALAR, cand, endian);
+            endian::put_i16(head, TIME_SCALAR, cand, endian);
         }
         return Ok(());
     }
@@ -144,8 +142,8 @@ mod tests {
 
     fn head(delay: i16, scalar: i16) -> Vec<u8> {
         let mut h = vec![0u8; 240];
-        put_i16(&mut h, DELAY, delay, Endian::Big);
-        put_i16(&mut h, TIME_SCALAR, scalar, Endian::Big);
+        endian::put_i16(&mut h, DELAY, delay, Endian::Big);
+        endian::put_i16(&mut h, TIME_SCALAR, scalar, Endian::Big);
         h
     }
 

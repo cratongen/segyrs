@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use segyrs::{apply_scalar, ReadAt};
 
 use crate::clip::p98;
-use crate::source::{Dim, Source};
+use crate::source::{DecodeOut, Dim, Source};
 use crate::{Error, Result};
 
 /// Header coordinate to label the horizontal axis of a section with,
@@ -145,9 +145,10 @@ impl Section {
 
     /// Grid cell under pixel `(px, py)` of the plot area (nearest).
     pub fn cell_at(&self, px: usize, py: usize) -> (usize, usize) {
-        let col = (px * self.width / self.pixels.0.max(1)).min(self.width - 1);
-        let row = (py * self.height / self.pixels.1.max(1)).min(self.height - 1);
-        (col, row)
+        (
+            (px * self.width / self.pixels.0.max(1)).min(self.width - 1),
+            (py * self.height / self.pixels.1.max(1)).min(self.height - 1),
+        )
     }
 
     /// `inline 3` style description of the fixed dims.
@@ -167,7 +168,9 @@ pub(crate) fn label_name(dim: Dim) -> &'static str {
     }
 }
 
-pub(crate) fn fmt_num(v: f64) -> String {
+/// Compact coordinate formatting: exact integer when whole, else up to 3
+/// decimals without trailing zeros.
+pub fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
@@ -183,6 +186,27 @@ fn max_abs(acc: f32, v: f32) -> f32 {
         v
     } else {
         acc
+    }
+}
+
+type ColumnTraces = Option<Vec<Option<u32>>>;
+type PlaneGrid = (Vec<f32>, Axis, Axis, ColumnTraces, usize);
+
+struct Prepared {
+    fixed: Vec<Fixed>,
+    kx: usize,
+    ky: usize,
+    xr: Range<usize>,
+    yr: Range<usize>,
+}
+
+fn axis(dim: Dim, name: impl Into<String>, labels: Vec<f64>, max_bins: usize) -> Axis {
+    let bins = labels.len().min(max_bins);
+    Axis {
+        dim,
+        name: name.into(),
+        labels,
+        bins,
     }
 }
 
@@ -204,6 +228,11 @@ impl<R: ReadAt + 'static> Source<R> {
             .collect()
     }
 
+    /// Validate `spec` against this source without reading any samples.
+    pub fn validate_spec(&self, spec: &PlaneSpec) -> Result<()> {
+        self.prepare_spec(spec).map(|_| ())
+    }
+
     /// Read one plane, binned to the pixel grid.
     ///
     /// Only the traces of the plane are read, and only the samples inside the
@@ -211,77 +240,95 @@ impl<R: ReadAt + 'static> Source<R> {
     /// that hold more than one sample keep the sample of largest magnitude, so
     /// a thin peak survives zooming out.
     pub fn section(&self, spec: &PlaneSpec) -> Result<Section> {
+        let p = self.prepare_spec(spec)?;
+        let (values, x, y, column_traces, traces_read) = if self.dims[p.ky].is_vertical() {
+            self.vertical_section(spec, &p)?
+        } else {
+            self.slice(spec, &p)?
+        };
+        Ok(Section {
+            width: x.bins,
+            height: y.bins,
+            p98: p98(&values),
+            values,
+            x,
+            y,
+            fixed: p.fixed,
+            pixels: (spec.width, spec.height),
+            column_traces,
+            traces_read,
+        })
+    }
+
+    fn prepare_spec(&self, spec: &PlaneSpec) -> Result<Prepared> {
         if spec.width == 0 || spec.height == 0 {
             return Err(Error::Empty("pixel grid has no pixels"));
         }
-        let fixed = self.check_fixed(&spec.fixed)?;
-        let free: Vec<Dim> = self
-            .dims
-            .iter()
-            .copied()
-            .filter(|d| !spec.fixed.iter().any(|(f, _)| f == d))
+        let mut fixed = Vec::with_capacity(spec.fixed.len());
+        for (i, &(dim, index)) in spec.fixed.iter().enumerate() {
+            let k = self.axis_of(dim).ok_or(Error::NoDim {
+                dim,
+                dims: self.dims.clone(),
+            })?;
+            if spec.fixed[..i].iter().any(|(d, _)| *d == dim) {
+                return Err(Error::Duplicate(dim));
+            }
+            let len = self.coords[k].len();
+            if index >= len {
+                return Err(Error::Index { dim, index, len });
+            }
+            fixed.push(Fixed {
+                dim,
+                index,
+                coord: self.coords[k][index],
+            });
+        }
+        // Report fixed dims in volume order, not request order.
+        fixed.sort_by_key(|f| self.axis_of(f.dim));
+        let free: Vec<usize> = (0..self.dims.len())
+            .filter(|&k| !spec.fixed.iter().any(|(f, _)| *f == self.dims[k]))
             .collect();
         if free.len() != 2 {
             return Err(Error::NotTwoD {
-                free,
+                free: free.into_iter().map(|k| self.dims[k]).collect(),
                 dims: self.dims.clone(),
             });
         }
         if let Some(live) = &spec.live {
-            if live.len() as u64 != self.file().layout().n_traces {
+            let want = self.file().layout().n_traces as usize;
+            if live.len() != want {
                 return Err(Error::Mask {
                     got: live.len(),
-                    want: self.file().layout().n_traces as usize,
+                    want,
                 });
             }
         }
-        let (xd, yd) = (free[0], free[1]);
         if spec.x_step == 0 || spec.y_step == 0 {
             return Err(Error::Empty("x_step and y_step must be at least 1"));
         }
-        if yd.is_vertical() {
-            self.vertical_section(spec, fixed, xd, yd)
-        } else {
-            if spec.x_coord.is_some() {
-                return Err(Error::Empty(
-                    "x_coord labels a section; a slice has no single trace per column",
-                ));
-            }
-            self.slice(spec, fixed, xd, yd)
+        let (kx, ky) = (free[0], free[1]);
+        let (xd, yd) = (self.dims[kx], self.dims[ky]);
+        if !yd.is_vertical() && spec.x_coord.is_some() {
+            return Err(Error::Empty(
+                "x_coord labels a section; a slice has no single trace per column",
+            ));
         }
+        let xr = Self::window(&spec.x_range, self.coords[kx].len(), xd)?;
+        let yr = Self::window(&spec.y_range, self.coords[ky].len(), yd)?;
+        Ok(Prepared {
+            fixed,
+            kx,
+            ky,
+            xr,
+            yr,
+        })
     }
 
-    fn check_fixed(&self, fixed: &[(Dim, usize)]) -> Result<Vec<Fixed>> {
-        let mut out = Vec::with_capacity(fixed.len());
-        for (i, (dim, index)) in fixed.iter().enumerate() {
-            let k = self.axis_of(*dim).ok_or(Error::NoDim {
-                dim: *dim,
-                dims: self.dims.clone(),
-            })?;
-            if fixed[..i].iter().any(|(d, _)| d == dim) {
-                return Err(Error::Duplicate(*dim));
-            }
-            let len = self.coords[k].len();
-            if *index >= len {
-                return Err(Error::Index {
-                    dim: *dim,
-                    index: *index,
-                    len,
-                });
-            }
-            out.push(Fixed {
-                dim: *dim,
-                index: *index,
-                coord: self.coords[k][*index],
-            });
-        }
-        // Report fixed dims in volume order, not request order.
-        out.sort_by_key(|f| self.axis_of(f.dim));
-        Ok(out)
-    }
-
-    fn fixed_pos(&self, fixed: &[Fixed], dim: Dim) -> Option<usize> {
-        fixed.iter().find(|f| f.dim == dim).map(|f| f.index)
+    fn hpos(&self, fixed: &[Fixed]) -> Vec<usize> {
+        self.dims[..self.dims.len() - 1]
+            .iter()
+            .map(|d| fixed.iter().find(|f| f.dim == *d).map_or(0, |f| f.index))
+            .collect()
     }
 
     fn live(&self, spec: &PlaneSpec, t: u32) -> bool {
@@ -298,8 +345,7 @@ impl<R: ReadAt + 'static> Source<R> {
 
     /// Header coordinate of trace `t` for `coord`, scalars applied.
     fn header_coord(&self, coord: Coord, t: u32) -> f64 {
-        let f = self.file();
-        let t = t as usize;
+        let (f, t) = (self.file(), t as usize);
         match coord {
             Coord::Inline => f64::from(f.inline()[t]),
             Coord::Crossline => f64::from(f.crossline()[t]),
@@ -309,66 +355,74 @@ impl<R: ReadAt + 'static> Source<R> {
         }
     }
 
-    /// Positions along a horizontal dim with every other horizontal dim fixed.
-    fn traces_along(&self, fixed: &[Fixed], along: Dim) -> Vec<u32> {
-        let hdims = &self.dims[..self.dims.len() - 1];
-        let k = self.axis_of(along).expect("free dim exists");
-        let mut pos: Vec<usize> = hdims
-            .iter()
-            .map(|d| self.fixed_pos(fixed, *d).unwrap_or(0))
-            .collect();
-        (0..self.coords[k].len())
-            .map(|p| {
-                pos[k] = p;
-                self.trace_at(&pos)
-            })
-            .collect()
+    fn slice_axis(
+        &self,
+        k: usize,
+        range: Range<usize>,
+        step: usize,
+        max_bins: usize,
+        sort: bool,
+    ) -> Result<(Axis, Vec<usize>)> {
+        let dim = self.dims[k];
+        let name = label_name(dim);
+        let (labels, idx) = prepare_axis(
+            self.coords[k].to_vec(),
+            (0..self.coords[k].len()).collect(),
+            sort,
+            name,
+            range,
+            step,
+        )?;
+        Ok((axis(dim, name, labels, max_bins), idx))
     }
 
-    fn vertical_section(
-        &self,
-        spec: &PlaneSpec,
-        fixed: Vec<Fixed>,
-        xd: Dim,
-        yd: Dim,
-    ) -> Result<Section> {
-        let kx = self.axis_of(xd).expect("free dim");
-        let ky = self.axis_of(yd).expect("free dim");
-        let mut traces = self.traces_along(&fixed, xd);
-        let (mut labels, name) = match spec.x_coord {
-            None => (self.coords[kx].to_vec(), label_name(xd).to_string()),
+    fn vertical_section(&self, spec: &PlaneSpec, p: &Prepared) -> Result<PlaneGrid> {
+        let (xd, yd) = (self.dims[p.kx], self.dims[p.ky]);
+        let mut pos = self.hpos(&p.fixed);
+        let traces: Vec<u32> = (0..self.coords[p.kx].len())
+            .map(|i| {
+                pos[p.kx] = i;
+                self.trace_at(&pos)
+            })
+            .collect();
+        let (labels, x_name) = match spec.x_coord {
+            None => (self.coords[p.kx].to_vec(), label_name(xd).to_string()),
             Some(c) => (
-                traces.iter().map(|t| self.header_coord(c, *t)).collect(),
+                traces.iter().map(|&t| self.header_coord(c, t)).collect(),
                 c.as_str().to_string(),
             ),
         };
-        order_axis(&mut labels, &mut traces, spec.sort, &name)?;
-        let xr = Self::window(&spec.x_range, labels.len(), xd)?;
-        let yr = Self::window(&spec.y_range, self.coords[ky].len(), yd)?;
-        let step = spec.x_step;
-        let traces: Vec<u32> = traces[xr.clone()].iter().copied().step_by(step).collect();
-        let labels: Vec<f64> = labels[xr].iter().copied().step_by(step).collect();
-        let traces = &traces[..];
+        let (x_labels, traces) = prepare_axis(
+            labels,
+            traces,
+            spec.sort,
+            &x_name,
+            p.xr.clone(),
+            spec.x_step,
+        )?;
+        let x = axis(xd, x_name, x_labels, spec.width);
         // Samples kept: every y_step-th of the window, read as one span per trace.
         let ys = spec.y_step;
-        let ny = yr.len().div_ceil(ys);
-        let nbx = traces.len().min(spec.width);
-        let nby = ny.min(spec.height);
-        let d = self.decoder;
-        let reader = self.reader();
+        let y_labels: Vec<f64> = self.coords[p.ky][p.yr.clone()]
+            .iter()
+            .copied()
+            .step_by(ys)
+            .collect();
+        let y = axis(yd, label_name(yd), y_labels, spec.height);
+        let (nbx, nby, ny) = (x.bins, y.bins, y.labels.len());
+        let span = p.yr.start..p.yr.start + (ny - 1) * ys + 1;
+        let (d, reader) = (self.decoder, self.reader());
         let columns: Vec<Vec<f32>> = (0..nbx)
             .into_par_iter()
             .map_init(
-                || (Vec::new(), vec![0f32; yr.len()]),
+                || (Vec::new(), vec![0f32; span.len()]),
                 |(buf, tmp), b| -> Result<Vec<f32>> {
                     let mut col = vec![f32::NAN; nby];
                     for &t in &traces[bin_range(traces.len(), nbx, b)] {
                         if !self.live(spec, t) {
                             continue;
                         }
-                        // The span up to the last kept sample, one read.
-                        let span = yr.start..yr.start + (ny - 1) * ys + 1;
-                        d.read(reader, t, span.clone(), buf, &mut tmp[..span.len()])?;
+                        d.read(reader, t, span.clone(), buf, DecodeOut::F32(tmp))?;
                         for (yb, c) in col.iter_mut().enumerate() {
                             for i in bin_range(ny, nby, yb) {
                                 *c = max_abs(*c, tmp[i * ys]);
@@ -381,88 +435,46 @@ impl<R: ReadAt + 'static> Source<R> {
             .collect::<Result<_>>()?;
         let mut values = vec![f32::NAN; nbx * nby];
         for (c, col) in columns.iter().enumerate() {
-            for (r, v) in col.iter().enumerate() {
-                values[r * nbx + c] = *v;
+            for (r, &v) in col.iter().enumerate() {
+                values[r * nbx + c] = v;
             }
         }
-        let traces_read = traces.iter().filter(|t| self.live(spec, **t)).count();
+        let traces_read = traces.iter().filter(|&&t| self.live(spec, t)).count();
         let column_traces = (nbx == traces.len()).then(|| {
             traces
                 .iter()
-                .map(|t| self.live(spec, *t).then_some(*t))
+                .map(|&t| self.live(spec, t).then_some(t))
                 .collect()
         });
-        Ok(Section {
-            width: nbx,
-            height: nby,
-            p98: p98(&values),
-            values,
-            x: Axis {
-                dim: xd,
-                name,
-                labels,
-                bins: nbx,
-            },
-            y: Axis {
-                dim: yd,
-                name: label_name(yd).to_string(),
-                labels: self.coords[ky][yr].iter().copied().step_by(ys).collect(),
-                bins: nby,
-            },
-            fixed,
-            pixels: (spec.width, spec.height),
-            column_traces,
-            traces_read,
-        })
+        Ok((values, x, y, column_traces, traces_read))
     }
 
     /// A plane with the vertical dim fixed: one sample from every trace.
-    fn slice(&self, spec: &PlaneSpec, fixed: Vec<Fixed>, xd: Dim, yd: Dim) -> Result<Section> {
-        let kx = self.axis_of(xd).expect("free dim");
-        let ky = self.axis_of(yd).expect("free dim");
-        let vd = *self.dims.last().expect("vertical dim");
-        let s = self
-            .fixed_pos(&fixed, vd)
-            .expect("vertical fixed in a slice");
-        let mut xl = self.coords[kx].to_vec();
-        let mut xperm: Vec<usize> = (0..xl.len()).collect();
-        order_axis(&mut xl, &mut xperm, spec.sort, label_name(xd))?;
-        let mut yl = self.coords[ky].to_vec();
-        let mut yperm: Vec<usize> = (0..yl.len()).collect();
-        order_axis(&mut yl, &mut yperm, spec.sort, label_name(yd))?;
-        let xr = Self::window(&spec.x_range, xl.len(), xd)?;
-        let yr = Self::window(&spec.y_range, yl.len(), yd)?;
-        // Positions kept along each axis (indices into the sorted labels).
-        let xs: Vec<usize> = xr.step_by(spec.x_step).collect();
-        let ys: Vec<usize> = yr.step_by(spec.y_step).collect();
-        let nbx = xs.len().min(spec.width);
-        let nby = ys.len().min(spec.height);
-        // Trace of every (x, y) cell in the window, row-major in y.
-        let hdims = &self.dims[..self.dims.len() - 1];
-        let base: Vec<usize> = hdims
-            .iter()
-            .map(|d| self.fixed_pos(&fixed, *d).unwrap_or(0))
-            .collect();
-        let d = self.decoder;
-        let reader = self.reader();
+    fn slice(&self, spec: &PlaneSpec, p: &Prepared) -> Result<PlaneGrid> {
+        let s = p.fixed.last().expect("vertical fixed in a slice").index;
+        let (x, x_idx) = self.slice_axis(p.kx, p.xr.clone(), spec.x_step, spec.width, spec.sort)?;
+        let (y, y_idx) =
+            self.slice_axis(p.ky, p.yr.clone(), spec.y_step, spec.height, spec.sort)?;
+        let (nbx, nby) = (x.bins, y.bins);
+        let base = self.hpos(&p.fixed);
+        let (d, reader) = (self.decoder, self.reader());
         let rows: Vec<(Vec<f32>, usize)> = (0..nby)
             .into_par_iter()
             .map_init(
                 || (Vec::new(), base.clone()),
                 |(buf, pos), b| -> Result<(Vec<f32>, usize)> {
                     let mut row = vec![f32::NAN; nbx];
-                    let mut read = 0usize;
-                    let mut one = [0f32];
-                    for yi in bin_range(ys.len(), nby, b) {
-                        pos[ky] = yperm[ys[yi]];
+                    let (mut read, mut one) = (0usize, [0f32]);
+                    for &yi in &y_idx[bin_range(y_idx.len(), nby, b)] {
+                        pos[p.ky] = yi;
                         for (xb, cell) in row.iter_mut().enumerate() {
-                            for xi in bin_range(xs.len(), nbx, xb) {
-                                pos[kx] = xperm[xs[xi]];
+                            for &xi in &x_idx[bin_range(x_idx.len(), nbx, xb)] {
+                                pos[p.kx] = xi;
                                 let t = self.trace_at(pos);
                                 if t == u32::MAX || !self.live(spec, t) {
                                     continue;
                                 }
-                                d.read(reader, t, s..s + 1, buf, &mut one)?;
+                                d.read(reader, t, s..s + 1, buf, DecodeOut::F32(&mut one))?;
                                 read += 1;
                                 *cell = max_abs(*cell, one[0]);
                             }
@@ -474,52 +486,39 @@ impl<R: ReadAt + 'static> Source<R> {
             .collect::<Result<_>>()?;
         let traces_read = rows.iter().map(|(_, n)| n).sum();
         let values: Vec<f32> = rows.into_iter().flat_map(|(r, _)| r).collect();
-        Ok(Section {
-            width: nbx,
-            height: nby,
-            p98: p98(&values),
-            values,
-            x: Axis {
-                dim: xd,
-                name: label_name(xd).to_string(),
-                labels: xs.iter().map(|i| xl[*i]).collect(),
-                bins: nbx,
-            },
-            y: Axis {
-                dim: yd,
-                name: label_name(yd).to_string(),
-                labels: ys.iter().map(|i| yl[*i]).collect(),
-                bins: nby,
-            },
-            fixed,
-            pixels: (spec.width, spec.height),
-            column_traces: None,
-            traces_read,
-        })
+        Ok((values, x, y, None, traces_read))
     }
 }
 
-/// Check that `labels` is monotonic (either direction, ties allowed). If it is
-/// not, sort it ascending with `items` when `sort` is set, else refuse (X-11).
-fn order_axis<T: Copy>(
-    labels: &mut Vec<f64>,
-    items: &mut Vec<T>,
+/// Check that `labels` is monotonic (sorting ascending with `items` when `sort`
+/// is set, else refusing per X-11), then apply `range` and `step`.
+fn prepare_axis<T: Copy>(
+    mut labels: Vec<f64>,
+    mut items: Vec<T>,
     sort: bool,
     name: &str,
-) -> Result<()> {
+    range: Range<usize>,
+    step: usize,
+) -> Result<(Vec<f64>, Vec<T>)> {
     let inc = labels.windows(2).all(|w| w[0] <= w[1]);
     let dec = labels.windows(2).all(|w| w[0] >= w[1]);
-    if inc || dec {
-        return Ok(());
+    if !inc && !dec {
+        if !sort {
+            return Err(Error::UnsortedCoordinate {
+                coord: name.to_string(),
+            });
+        }
+        let mut idx: Vec<usize> = (0..labels.len()).collect();
+        idx.sort_by(|a, b| labels[*a].total_cmp(&labels[*b]));
+        labels = idx.iter().map(|i| labels[*i]).collect();
+        items = idx.iter().map(|i| items[*i]).collect();
     }
-    if !sort {
-        return Err(Error::UnsortedCoordinate {
-            coord: name.to_string(),
-        });
-    }
-    let mut idx: Vec<usize> = (0..labels.len()).collect();
-    idx.sort_by(|a, b| labels[*a].total_cmp(&labels[*b]));
-    *labels = idx.iter().map(|i| labels[*i]).collect();
-    *items = idx.iter().map(|i| items[*i]).collect();
-    Ok(())
+    Ok((
+        labels[range.clone()]
+            .iter()
+            .copied()
+            .step_by(step)
+            .collect(),
+        items[range].iter().copied().step_by(step).collect(),
+    ))
 }

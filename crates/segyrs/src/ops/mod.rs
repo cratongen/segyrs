@@ -31,21 +31,13 @@ use std::io;
 
 use rayon::prelude::*;
 
-use crate::endian::Endian;
+use crate::endian::{self, Endian};
 use crate::error::{Error, Result};
 use crate::file::{File, ReadAt};
-use crate::header::HeaderColumns;
 use crate::sample::{self, SampleFormat, Samples};
-
-pub(crate) const TRACE_HEADER: usize = 240;
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidInput, msg.into()))
-}
-
-/// Bytes of trace header per trace, including rev 2 extension blocks.
-pub(crate) fn header_len<R: ReadAt>(file: &File<R>) -> usize {
-    TRACE_HEADER * (1 + usize::from(file.layout().extra_trace_header_blocks))
 }
 
 /// Refuse a trace list that reaches past the file before any byte is written.
@@ -55,10 +47,6 @@ pub(crate) fn check_traces<R: ReadAt>(file: &File<R>, traces: &[u64]) -> Result<
         Some(t) => Err(invalid(format!("trace {t} is outside 0..{n}"))),
         None => file.verify_traces(traces),
     }
-}
-
-pub(crate) fn trace_offset<R: ReadAt>(file: &File<R>, trace: u64) -> u64 {
-    file.layout().data_start + trace * file.stride()
 }
 
 /// True when raw sample bytes cannot be cut or patched without re-pairing.
@@ -78,8 +66,9 @@ pub(crate) fn read_window<R: ReadAt>(
     count: usize,
     buf: &mut Vec<u8>,
 ) -> Result<Endian> {
+    let layout = file.layout();
     let width = file.format().width() as u64;
-    let lo = trace_offset(file, trace) + header_len(file) as u64 + start as u64 * width;
+    let lo = layout.trace_offset(trace) + layout.header_len() as u64 + start as u64 * width;
     let len = count as u64 * width;
     if !odd_pairwise(file) {
         buf.resize(len as usize, 0);
@@ -90,46 +79,11 @@ pub(crate) fn read_window<R: ReadAt>(
     let a1 = (lo + len).div_ceil(2) * 2;
     let mut wide = vec![0u8; (a1 - a0) as usize];
     file.reader().read_at(a0, &mut wide)?;
-    for pair in wide.chunks_exact_mut(2) {
-        pair.swap(0, 1);
-    }
+    endian::pair_swap(&mut wide);
     let skip = (lo - a0) as usize;
     buf.clear();
     buf.extend_from_slice(&wide[skip..skip + len as usize]);
     Ok(Endian::Big)
-}
-
-/// Turn big-endian value bytes into `endian` order, in place.
-pub(crate) fn order_bytes(big: &mut [u8], endian: Endian) {
-    match endian {
-        Endian::Big => {}
-        Endian::Little => big.reverse(),
-        Endian::Pair => {
-            for pair in big.chunks_exact_mut(2) {
-                pair.swap(0, 1);
-            }
-        }
-    }
-}
-
-pub(crate) fn put_u16(buf: &mut [u8], off: usize, value: u16, endian: Endian) {
-    let mut b = value.to_be_bytes();
-    order_bytes(&mut b, endian);
-    buf[off..off + 2].copy_from_slice(&b);
-}
-
-pub(crate) fn put_i16(buf: &mut [u8], off: usize, value: i16, endian: Endian) {
-    put_u16(buf, off, value as u16, endian);
-}
-
-pub(crate) fn put_u32(buf: &mut [u8], off: usize, value: u32, endian: Endian) {
-    let mut b = value.to_be_bytes();
-    order_bytes(&mut b, endian);
-    buf[off..off + 4].copy_from_slice(&b);
-}
-
-pub(crate) fn put_i32(buf: &mut [u8], off: usize, value: i32, endian: Endian) {
-    put_u32(buf, off, value as u32, endian);
 }
 
 /// Decode a buffer of whole samples on every core.
@@ -156,48 +110,9 @@ pub(crate) fn par_decode(
         .collect();
     let mut acc = sample::empty_samples(format, 0);
     for part in parts {
-        extend_samples(&mut acc, part);
+        acc.extend(part);
     }
     acc
-}
-
-pub(crate) fn extend_samples(acc: &mut Samples, part: Samples) {
-    match (acc, part) {
-        (Samples::I8(a), Samples::I8(b)) => a.extend(b),
-        (Samples::U8(a), Samples::U8(b)) => a.extend(b),
-        (Samples::I16(a), Samples::I16(b)) => a.extend(b),
-        (Samples::U16(a), Samples::U16(b)) => a.extend(b),
-        (Samples::I32(a), Samples::I32(b)) => a.extend(b),
-        (Samples::U32(a), Samples::U32(b)) => a.extend(b),
-        (Samples::I64(a), Samples::I64(b)) => a.extend(b),
-        (Samples::U64(a), Samples::U64(b)) => a.extend(b),
-        (Samples::F32(a), Samples::F32(b)) => a.extend(b),
-        (Samples::F64(a), Samples::F64(b)) => a.extend(b),
-        _ => unreachable!("mixed sample buffers"),
-    }
-}
-
-/// Call `f` with every decoded sample widened to f64.
-pub(crate) fn for_each_f64(samples: &Samples, mut f: impl FnMut(usize, f64)) {
-    macro_rules! each {
-        ($v:expr) => {
-            for (i, x) in $v.iter().enumerate() {
-                f(i, *x as f64)
-            }
-        };
-    }
-    match samples {
-        Samples::I8(v) => each!(v),
-        Samples::U8(v) => each!(v),
-        Samples::I16(v) => each!(v),
-        Samples::U16(v) => each!(v),
-        Samples::I32(v) => each!(v),
-        Samples::U32(v) => each!(v),
-        Samples::I64(v) => each!(v),
-        Samples::U64(v) => each!(v),
-        Samples::F32(v) => each!(v),
-        Samples::F64(v) => each!(v),
-    }
 }
 
 /// Rounding direction when a value is stored in a sample format.
@@ -208,6 +123,22 @@ pub(crate) enum Round {
     /// Smallest representable value not below the input.
     Up,
     Nearest,
+}
+
+fn int_bounds(format: SampleFormat) -> (i128, i128) {
+    match format {
+        SampleFormat::Int8 => (i8::MIN.into(), i8::MAX.into()),
+        SampleFormat::Uint8 => (0, u8::MAX.into()),
+        SampleFormat::Int16 => (i16::MIN.into(), i16::MAX.into()),
+        SampleFormat::Uint16 => (0, u16::MAX.into()),
+        SampleFormat::Int24 => (-(1 << 23), (1 << 23) - 1),
+        SampleFormat::Uint24 => (0, (1 << 24) - 1),
+        SampleFormat::Int32 => (i32::MIN.into(), i32::MAX.into()),
+        SampleFormat::Uint32 => (0, u32::MAX.into()),
+        SampleFormat::Int64 => (i64::MIN.into(), i64::MAX.into()),
+        SampleFormat::Uint64 => (0, u64::MAX.into()),
+        _ => unreachable!("non-integer format"),
+    }
 }
 
 /// Encode one value in the on-disk sample format and byte order.
@@ -225,39 +156,44 @@ pub(crate) fn encode_value(
             "pairwise byte order with an odd sample width cannot be patched per sample",
         ));
     }
-    let int = |lo: f64, hi: f64| -> Result<i128> {
-        if value.is_nan() {
-            return Err(invalid(format!("{} cannot hold NaN", format.name())));
+    let mut buf = vec![0u8; format.width()];
+    match format {
+        SampleFormat::IbmFloat32 => {
+            if !value.is_finite() {
+                return Err(invalid("IBM float cannot hold NaN or infinity"));
+            }
+            let word = crate::write::f64_to_ibm_round(value, round)
+                .ok_or_else(|| invalid(format!("{value} is beyond the IBM float range")))?;
+            buf.copy_from_slice(&word.to_be_bytes());
         }
-        let r = match round {
-            Round::Down => value.floor(),
-            Round::Up => value.ceil(),
-            Round::Nearest => value.round(),
-        };
-        Ok(r.clamp(lo, hi) as i128)
-    };
-    let mut big: Vec<u8> = match format {
-        SampleFormat::IbmFloat32 => ibm_from_f64(value, round)?.to_be_bytes().to_vec(),
-        SampleFormat::IeeeFloat32 => f32_toward(value, round).to_bits().to_be_bytes().to_vec(),
-        SampleFormat::IeeeFloat64 => value.to_bits().to_be_bytes().to_vec(),
-        SampleFormat::Int8 => (int(-128.0, 127.0)? as i8).to_be_bytes().to_vec(),
-        SampleFormat::Uint8 => (int(0.0, 255.0)? as u8).to_be_bytes().to_vec(),
-        SampleFormat::Int16 => (int(-32768.0, 32767.0)? as i16).to_be_bytes().to_vec(),
-        SampleFormat::Uint16 => (int(0.0, 65535.0)? as u16).to_be_bytes().to_vec(),
-        SampleFormat::Int24 => (int(-8_388_608.0, 8_388_607.0)? as i32).to_be_bytes()[1..].to_vec(),
-        SampleFormat::Uint24 => (int(0.0, 16_777_215.0)? as u32).to_be_bytes()[1..].to_vec(),
-        SampleFormat::Int32 => (int(i32::MIN as f64, i32::MAX as f64)? as i32)
-            .to_be_bytes()
-            .to_vec(),
-        SampleFormat::Uint32 => (int(0.0, u32::MAX as f64)? as u32).to_be_bytes().to_vec(),
-        SampleFormat::Int64 => (int(i64::MIN as f64, i64::MAX as f64)? as i64)
-            .to_be_bytes()
-            .to_vec(),
-        SampleFormat::Uint64 => (int(0.0, u64::MAX as f64)? as u64).to_be_bytes().to_vec(),
+        SampleFormat::IeeeFloat32 => {
+            buf.copy_from_slice(&f32_toward(value, round).to_bits().to_be_bytes());
+        }
+        SampleFormat::IeeeFloat64 => buf.copy_from_slice(&value.to_bits().to_be_bytes()),
         SampleFormat::FixedGain => unreachable!("refused above"),
-    };
-    order_bytes(&mut big, endian);
-    Ok(big)
+        _ => {
+            if value.is_nan() {
+                return Err(invalid(format!("{} cannot hold NaN", format.name())));
+            }
+            let (lo, hi) = int_bounds(format);
+            let r = match round {
+                Round::Down => value.floor(),
+                Round::Up => value.ceil(),
+                Round::Nearest => value.round(),
+            };
+            let v = if r <= lo as f64 {
+                lo
+            } else if r >= hi as f64 {
+                hi
+            } else {
+                (r as i128).clamp(lo, hi)
+            };
+            crate::write::put_int(&mut buf, v, format, false)
+                .expect("value clamped to format range");
+        }
+    }
+    endian::order_bytes(&mut buf, endian);
+    Ok(buf)
 }
 
 /// Nearest f32 in the requested direction.
@@ -283,128 +219,44 @@ fn f32_toward(value: f64, round: Round) -> f32 {
     }
 }
 
-/// IBM System/360 single precision: sign, excess-64 base-16 exponent, 24-bit fraction.
-///
-/// Values beyond the IBM range are an error. Values below it become zero.
-fn ibm_from_f64(value: f64, round: Round) -> Result<u32> {
-    if !value.is_finite() {
-        return Err(invalid("IBM float cannot hold NaN or infinity"));
+/// Double-buffered chunk driver: fills each chunk of up to `chunk` traces with
+/// `fill_chunk` while writing the previous chunk to `sink` in parallel.
+pub(crate) fn stream_chunks<S, F>(
+    n: usize,
+    chunk: usize,
+    out_len: usize,
+    header_len: usize,
+    sink: &mut S,
+    mut fill_chunk: F,
+) -> Result<()>
+where
+    S: TraceSink + Send,
+    F: FnMut(usize, &mut [u8]) -> Result<()> + Send,
+{
+    if n == 0 || out_len == 0 {
+        return Ok(());
     }
-    if value == 0.0 {
-        return Ok(0);
-    }
-    let sign = if value < 0.0 { 0x8000_0000u32 } else { 0 };
-    let mag = value.abs();
-    // Magnitude rounding: toward zero, away from zero, or nearest.
-    let up = match round {
-        Round::Nearest => None,
-        Round::Down => Some(value < 0.0),
-        Round::Up => Some(value > 0.0),
-    };
-    // 16^(e-1) <= mag < 16^e, so mag / 16^e is in [1/16, 1).
-    let mut e = (mag.log2() / 4.0).floor() as i32 + 1;
+    let per = chunk.clamp(1, n);
+    let mut cur = vec![0u8; per * out_len];
+    let mut next = vec![0u8; per * out_len];
+    let mut start = 0usize;
+    let mut len = per;
+    fill_chunk(0, &mut cur[..len * out_len])?;
     loop {
-        let frac = mag / 16f64.powi(e);
-        if frac >= 1.0 {
-            e += 1;
-            continue;
+        let next_start = start + len;
+        if next_start >= n {
+            return sink.write_block(&cur[..len * out_len], out_len, header_len);
         }
-        if frac < 1.0 / 16.0 {
-            e -= 1;
-            continue;
-        }
-        let scaled = frac * 16_777_216.0;
-        let mut f = match up {
-            None => scaled.round(),
-            Some(true) => scaled.ceil(),
-            Some(false) => scaled.floor(),
-        } as u64;
-        let mut exp = e;
-        if f >= 1 << 24 {
-            f >>= 4;
-            exp += 1;
-        }
-        let biased = exp + 64;
-        if biased > 127 {
-            return Err(invalid(format!("{value} is beyond the IBM float range")));
-        }
-        if biased < 0 {
-            return Ok(sign);
-        }
-        return Ok(sign | ((biased as u32) << 24) | f as u32);
-    }
-}
-
-/// One header column viewed through its stored type.
-pub(crate) enum Col<'a> {
-    I16(&'a [i16]),
-    I32(&'a [i32]),
-    I64(&'a [i64]),
-    U16(&'a [u16]),
-    U32(&'a [u32]),
-    F64(&'a [f64]),
-}
-
-impl<'a> Col<'a> {
-    pub(crate) fn find(cols: &'a HeaderColumns, name: &str) -> Result<Self> {
-        if let Ok(v) = cols.i32(name) {
-            return Ok(Self::I32(v));
-        }
-        if let Ok(v) = cols.i16(name) {
-            return Ok(Self::I16(v));
-        }
-        if let Ok(v) = cols.u16(name) {
-            return Ok(Self::U16(v));
-        }
-        if let Ok(v) = cols.u32(name) {
-            return Ok(Self::U32(v));
-        }
-        if let Ok(v) = cols.i64(name) {
-            return Ok(Self::I64(v));
-        }
-        cols.f64(name).map(Self::F64)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::I16(v) => v.len(),
-            Self::I32(v) => v.len(),
-            Self::I64(v) => v.len(),
-            Self::U16(v) => v.len(),
-            Self::U32(v) => v.len(),
-            Self::F64(v) => v.len(),
-        }
-    }
-
-    pub(crate) fn f64_at(&self, i: usize) -> f64 {
-        match self {
-            Self::I16(v) => f64::from(v[i]),
-            Self::I32(v) => f64::from(v[i]),
-            Self::I64(v) => v[i] as f64,
-            Self::U16(v) => f64::from(v[i]),
-            Self::U32(v) => f64::from(v[i]),
-            Self::F64(v) => v[i],
-        }
-    }
-
-    /// Order-preserving u64 key: comparing keys compares the values.
-    pub(crate) fn key_at(&self, i: usize) -> u64 {
-        const SIGN: u64 = 1 << 63;
-        match self {
-            Self::I16(v) => (i64::from(v[i]) as u64) ^ SIGN,
-            Self::I32(v) => (i64::from(v[i]) as u64) ^ SIGN,
-            Self::I64(v) => (v[i] as u64) ^ SIGN,
-            Self::U16(v) => u64::from(v[i]),
-            Self::U32(v) => u64::from(v[i]),
-            Self::F64(v) => {
-                let bits = v[i].to_bits();
-                if bits & SIGN != 0 {
-                    !bits
-                } else {
-                    bits | SIGN
-                }
-            }
-        }
+        let next_len = per.min(n - next_start);
+        let (wrote, filled) = rayon::join(
+            || sink.write_block(&cur[..len * out_len], out_len, header_len),
+            || fill_chunk(next_start, &mut next[..next_len * out_len]),
+        );
+        wrote?;
+        filled?;
+        std::mem::swap(&mut cur, &mut next);
+        start = next_start;
+        len = next_len;
     }
 }
 
@@ -426,62 +278,38 @@ where
     S: TraceSink + Send,
     F: Fn(usize, &mut [u8]) -> Result<()> + Sync,
 {
-    if n == 0 || out_len == 0 {
-        return Ok(());
-    }
-    let per = ((budget.get() / 2) / out_len as u64).max(1) as usize;
-    let per = per.min(n);
-    let mut cur = vec![0u8; per * out_len];
-    let mut next = vec![0u8; per * out_len];
-    let fill_chunk = |buf: &mut [u8], first: usize| -> Result<()> {
+    let per = ((budget.get() / 2) / out_len.max(1) as u64).max(1) as usize;
+    stream_chunks(n, per, out_len, header_len, sink, |first, buf| {
         buf.par_chunks_mut(out_len)
             .enumerate()
             .map(|(i, out)| fill(first + i, out))
             .find_first(Result::is_err)
             .unwrap_or(Ok(()))
-    };
-    let mut start = 0usize;
-    let mut len = per.min(n);
-    fill_chunk(&mut cur[..len * out_len], 0)?;
-    loop {
-        let next_start = start + len;
-        if next_start >= n {
-            return sink.write_block(&cur[..len * out_len], out_len, header_len);
-        }
-        let next_len = per.min(n - next_start);
-        let (wrote, filled) = rayon::join(
-            || sink.write_block(&cur[..len * out_len], out_len, header_len),
-            || fill_chunk(&mut next[..next_len * out_len], next_start),
-        );
-        wrote?;
-        filled?;
-        std::mem::swap(&mut cur, &mut next);
-        start = next_start;
-        len = next_len;
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sample::ibm_to_f32;
+    use crate::write::f64_to_ibm_round;
 
     #[test]
     fn ibm_encode_round_trips() {
         for v in [1.0f64, -1.0, 0.5, 118.625, -3.25e-5, 7.0e30, 1.0e-30] {
-            let word = ibm_from_f64(v, Round::Nearest).unwrap();
+            let word = f64_to_ibm_round(v, Round::Nearest).unwrap();
             let back = f64::from(ibm_to_f32(word));
             assert!(
                 (back - v).abs() <= v.abs() * 1e-6,
                 "{v} -> {word:#x} -> {back}"
             );
         }
-        assert_eq!(ibm_from_f64(1.0, Round::Nearest).unwrap(), 0x4110_0000);
-        assert_eq!(ibm_from_f64(-1.0, Round::Nearest).unwrap(), 0xc110_0000);
+        assert_eq!(f64_to_ibm_round(1.0, Round::Nearest).unwrap(), 0x4110_0000);
+        assert_eq!(f64_to_ibm_round(-1.0, Round::Nearest).unwrap(), 0xc110_0000);
         let hi = 0.1f64;
-        assert!(f64::from(ibm_to_f32(ibm_from_f64(hi, Round::Down).unwrap())) <= hi);
-        assert!(f64::from(ibm_to_f32(ibm_from_f64(hi, Round::Up).unwrap())) >= hi);
-        assert!(f64::from(ibm_to_f32(ibm_from_f64(-hi, Round::Down).unwrap())) <= -hi);
+        assert!(f64::from(ibm_to_f32(f64_to_ibm_round(hi, Round::Down).unwrap())) <= hi);
+        assert!(f64::from(ibm_to_f32(f64_to_ibm_round(hi, Round::Up).unwrap())) >= hi);
+        assert!(f64::from(ibm_to_f32(f64_to_ibm_round(-hi, Round::Down).unwrap())) <= -hi);
     }
 
     #[test]

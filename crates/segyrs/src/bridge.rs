@@ -65,28 +65,25 @@ impl RawError {
     }
 }
 
+const IO_KINDS: &[io::ErrorKind] = &[
+    io::ErrorKind::Other,
+    io::ErrorKind::NotFound,
+    io::ErrorKind::PermissionDenied,
+    io::ErrorKind::InvalidInput,
+    io::ErrorKind::OutOfMemory,
+    io::ErrorKind::UnexpectedEof,
+    io::ErrorKind::TimedOut,
+];
+
 fn kind_code(kind: io::ErrorKind) -> u8 {
-    match kind {
-        io::ErrorKind::NotFound => 1,
-        io::ErrorKind::PermissionDenied => 2,
-        io::ErrorKind::InvalidInput => 3,
-        io::ErrorKind::OutOfMemory => 4,
-        io::ErrorKind::UnexpectedEof => 5,
-        io::ErrorKind::TimedOut => 6,
-        _ => 0,
-    }
+    IO_KINDS.iter().position(|&k| k == kind).unwrap_or(0) as u8
 }
 
 fn kind_from(code: u8) -> io::ErrorKind {
-    match code {
-        1 => io::ErrorKind::NotFound,
-        2 => io::ErrorKind::PermissionDenied,
-        3 => io::ErrorKind::InvalidInput,
-        4 => io::ErrorKind::OutOfMemory,
-        5 => io::ErrorKind::UnexpectedEof,
-        6 => io::ErrorKind::TimedOut,
-        _ => io::ErrorKind::Other,
-    }
+    IO_KINDS
+        .get(usize::from(code))
+        .copied()
+        .unwrap_or(io::ErrorKind::Other)
 }
 
 /// The function table and context of an exported reader. The struct that
@@ -292,6 +289,14 @@ impl ForeignReader {
     }
 }
 
+fn call_status(ok: bool, err: RawError) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(err.into_error())
+    }
+}
+
 impl ReadAt for ForeignReader {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let mut err = RawError::new();
@@ -300,11 +305,7 @@ impl ReadAt for ForeignReader {
         let ok = unsafe {
             (self.raw.read_at)(self.raw.ctx, offset, buf.as_mut_ptr(), buf.len(), &mut err)
         };
-        if ok {
-            Ok(())
-        } else {
-            Err(err.into_error())
-        }
+        call_status(ok, err)
     }
 
     fn as_bytes(&self) -> Option<&[u8]> {
@@ -325,18 +326,11 @@ impl ReadAt for ForeignReader {
         // SAFETY: `flat` holds `2 * ranges.len()` values for the call.
         let ok =
             unsafe { (self.raw.prefetch)(self.raw.ctx, flat.as_ptr(), ranges.len(), &mut err) };
-        if ok {
-            Ok(())
-        } else {
-            Err(err.into_error())
-        }
+        call_status(ok, err)
     }
 
     fn access_hint(&self, hint: AccessHint) {
-        let code = match hint {
-            AccessHint::Random => 0,
-            AccessHint::Normal => 1,
-        };
+        let code = u8::from(matches!(hint, AccessHint::Normal));
         // SAFETY: `ctx` is this struct's live reference.
         unsafe { (self.raw.access_hint)(self.raw.ctx, code) }
     }
@@ -345,6 +339,26 @@ impl ReadAt for ForeignReader {
         // SAFETY: `ctx` is this struct's live reference.
         unsafe { (self.raw.release)(self.raw.ctx, range.start, range.end) }
     }
+}
+
+/// Parse a sample format name as `segyrs.open` and the writer accept it.
+pub fn parse_format(name: &str) -> Result<SampleFormat> {
+    SampleFormat::parse(name).ok_or_else(|| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown sample_format {name:?}"),
+        ))
+    })
+}
+
+/// Parse a byte-order name as `segyrs.open` and the writer accept it.
+pub fn parse_endian(name: &str) -> Result<Endian> {
+    Endian::parse(name).ok_or_else(|| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("endian {name:?} is not \"big\", \"little\", or \"pairwise\""),
+        ))
+    })
 }
 
 /// [`OpenOptions`] and [`Scan`] from the names the Python `segyrs.open`
@@ -364,13 +378,10 @@ pub fn open_options(
         _ => return Err(format!("scan {scan:?} is not \"auto\" or \"full\"")),
     };
     let sample_format = sample_format
-        .map(|s| SampleFormat::parse(s).ok_or_else(|| format!("unknown sample_format {s:?}")))
+        .map(|s| parse_format(s).map_err(|e| python_error(&e).1))
         .transpose()?;
     let endian = endian
-        .map(|s| {
-            Endian::parse(s)
-                .ok_or_else(|| format!("endian {s:?} is not \"big\", \"little\", or \"pairwise\""))
-        })
+        .map(|s| parse_endian(s).map_err(|e| python_error(&e).1))
         .transpose()?;
     let gain = gain
         .map(|s| Gain::parse(s).ok_or_else(|| format!("gain {s:?} is not \"rev0\" or \"rev2\"")))
