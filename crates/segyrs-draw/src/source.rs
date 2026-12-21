@@ -103,22 +103,28 @@ impl MapReader {
     }
 }
 
-impl ReadAt for MapReader {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> segyrs::Result<()> {
-        let data = self.bytes();
-        match usize::try_from(offset)
-            .ok()
-            .and_then(|s| data.get(s..s.checked_add(buf.len())?))
-        {
-            Some(src) => {
-                buf.copy_from_slice(src);
-                Ok(())
-            }
-            None => Err(segyrs::Error::Io(std::io::Error::new(
+#[inline]
+fn slice_at(data: &[u8], offset: u64, len: usize) -> segyrs::Result<&[u8]> {
+    usize::try_from(offset)
+        .ok()
+        .and_then(|s| data.get(s..s.checked_add(len)?))
+        .ok_or_else(|| {
+            segyrs::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "read past end of file",
-            ))),
-        }
+            ))
+        })
+}
+
+impl ReadAt for MapReader {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> segyrs::Result<()> {
+        let src = slice_at(self.bytes(), offset, buf.len())?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn as_bytes(&self) -> Option<&[u8]> {
+        Some(self.bytes())
     }
 }
 
@@ -155,6 +161,25 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
+    /// Byte range in the file read for samples `s` of trace `t`.
+    #[inline]
+    pub fn byte_range(&self, t: u32, s: Range<usize>) -> Range<u64> {
+        let w = self.format.width();
+        let base = self.data_start + u64::from(t) * self.stride + self.header_len;
+        let rel = s.start * w..s.end * w;
+        if self.endian == Endian::Pair && w % 2 == 1 {
+            let lo = rel.start & !1;
+            let hi = if rel.end % 2 == 1 && rel.end < self.ns * w {
+                rel.end + 1
+            } else {
+                rel.end
+            };
+            base + lo as u64..base + hi as u64
+        } else {
+            base + rel.start as u64..base + rel.end as u64
+        }
+    }
+
     /// Read samples `s` of trace `t` and decode them into `out`.
     ///
     /// Only those bytes are read, except for pairwise byte order with an odd
@@ -184,7 +209,12 @@ impl Decoder {
                 rel.end
             };
             buf.resize(hi - lo, 0);
-            reader.read_at(base + lo as u64, buf)?;
+            if let Some(all) = reader.as_bytes() {
+                let src = slice_at(all, base + lo as u64, hi - lo)?;
+                buf.copy_from_slice(src);
+            } else {
+                reader.read_at(base + lo as u64, buf)?;
+            }
             swap_pairs(buf);
             let skip = rel.start - lo;
             decode(
@@ -194,6 +224,9 @@ impl Decoder {
                 self.gain,
                 out,
             )
+        } else if let Some(all) = reader.as_bytes() {
+            let src = slice_at(all, base + rel.start as u64, rel.len())?;
+            decode(src, self.format, self.endian, self.gain, out)
         } else {
             buf.resize(rel.len(), 0);
             reader.read_at(base + rel.start as u64, buf)?;
@@ -214,13 +247,42 @@ pub(crate) fn decode(
     if format == SampleFormat::FixedGain && gain.is_none() {
         return Err(Error::Core(segyrs::Error::Format4NeedsGain));
     }
+    const CHUNK: usize = 256;
+    let w = format.width();
     macro_rules! via {
         ($var:ident, $ty:ty, $out:expr) => {{
-            let mut tmp = vec![<$ty>::default(); $out.len()];
-            decode_into(bytes, format, endian, gain, SamplesMut::$var(&mut tmp));
+            let mut tmp = [<$ty>::default(); CHUNK];
             match $out {
-                DecodeOut::F32(dst) => dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = v as f32),
-                DecodeOut::F64(dst) => dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = v as f64),
+                DecodeOut::F32(dst) => {
+                    for (bchunk, dchunk) in bytes.chunks(CHUNK * w).zip(dst.chunks_mut(CHUNK)) {
+                        let n = dchunk.len();
+                        decode_into(
+                            bchunk,
+                            format,
+                            endian,
+                            gain,
+                            SamplesMut::$var(&mut tmp[..n]),
+                        );
+                        for (o, &v) in dchunk.iter_mut().zip(&tmp[..n]) {
+                            *o = v as f32;
+                        }
+                    }
+                }
+                DecodeOut::F64(dst) => {
+                    for (bchunk, dchunk) in bytes.chunks(CHUNK * w).zip(dst.chunks_mut(CHUNK)) {
+                        let n = dchunk.len();
+                        decode_into(
+                            bchunk,
+                            format,
+                            endian,
+                            gain,
+                            SamplesMut::$var(&mut tmp[..n]),
+                        );
+                        for (o, &v) in dchunk.iter_mut().zip(&tmp[..n]) {
+                            *o = v as f64;
+                        }
+                    }
+                }
             }
         }};
     }
@@ -232,14 +294,24 @@ pub(crate) fn decode(
             decode_into(bytes, format, endian, gain, SamplesMut::F64(dst));
         }
         (SampleFormat::IbmFloat32 | SampleFormat::IeeeFloat32, DecodeOut::F64(dst)) => {
-            let mut tmp = vec![0f32; dst.len()];
-            decode_into(bytes, format, endian, gain, SamplesMut::F32(&mut tmp));
-            dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = f64::from(v));
+            let mut tmp = [0f32; CHUNK];
+            for (bchunk, dchunk) in bytes.chunks(CHUNK * w).zip(dst.chunks_mut(CHUNK)) {
+                let n = dchunk.len();
+                decode_into(bchunk, format, endian, gain, SamplesMut::F32(&mut tmp[..n]));
+                for (o, &v) in dchunk.iter_mut().zip(&tmp[..n]) {
+                    *o = f64::from(v);
+                }
+            }
         }
         (SampleFormat::IeeeFloat64 | SampleFormat::FixedGain, DecodeOut::F32(dst)) => {
-            let mut tmp = vec![0f64; dst.len()];
-            decode_into(bytes, format, endian, gain, SamplesMut::F64(&mut tmp));
-            dst.iter_mut().zip(tmp).for_each(|(o, v)| *o = v as f32);
+            let mut tmp = [0f64; CHUNK];
+            for (bchunk, dchunk) in bytes.chunks(CHUNK * w).zip(dst.chunks_mut(CHUNK)) {
+                let n = dchunk.len();
+                decode_into(bchunk, format, endian, gain, SamplesMut::F64(&mut tmp[..n]));
+                for (o, &v) in dchunk.iter_mut().zip(&tmp[..n]) {
+                    *o = v as f32;
+                }
+            }
         }
         (SampleFormat::Int32 | SampleFormat::Int24, out) => via!(I32, i32, out),
         (SampleFormat::Uint32 | SampleFormat::Uint24, out) => via!(U32, u32, out),
@@ -251,6 +323,34 @@ pub(crate) fn decode(
         (SampleFormat::Uint8, out) => via!(U8, u8, out),
     }
     Ok(())
+}
+
+/// Compute O(1) C-order trace strides `[inline, crossline, offset]` for a
+/// verified complete sorted grid whose `g.axes` spans all `h_dims` horizontal dims.
+fn compute_grid_strides(g: &segyrs::Geometry, h_dims: usize, n: usize) -> Option<[usize; 3]> {
+    if !g.kind.is_grid() || g.axes.len() != h_dims || n > u32::MAX as usize {
+        return None;
+    }
+    let mut strides = [0usize; 3];
+    let mut seen = [false; 3];
+    let mut stride = 1usize;
+    for &ax in g.axes.iter().rev() {
+        let (slot, len) = match ax {
+            segyrs::Axis::Inline => (0, g.inlines.len()),
+            segyrs::Axis::Crossline => (1, g.crosslines.len()),
+            segyrs::Axis::Offset => (2, g.offsets.len()),
+        };
+        if slot >= h_dims || seen[slot] || len == 0 {
+            return None;
+        }
+        seen[slot] = true;
+        strides[slot] = stride;
+        stride = stride.checked_mul(len)?;
+    }
+    if stride != n || !seen[..h_dims].iter().all(|&s| s) {
+        return None;
+    }
+    Some(strides)
 }
 
 /// Whatever owns the core [`File`] a [`Source`] draws from: a `Box`, an
@@ -270,6 +370,8 @@ pub struct Source<R: ReadAt + 'static = MapReader> {
     /// (line numbers, offsets, trace numbers, milliseconds).
     pub(crate) coords: Vec<Arc<[f64]>>,
     pub(crate) decoder: Decoder,
+    /// O(1) trace strides `[inline, crossline, offset]` for complete sorted grids.
+    grid_strides: Option<[usize; 3]>,
     delay_us: i64,
     interval_us: i64,
 }
@@ -310,7 +412,7 @@ impl<R: ReadAt + 'static> Source<R> {
         file.verify_geometry()?;
         let g = file.geometry();
         let n = layout.n_traces as usize;
-        let (mut dims, mut coords): (Vec<Dim>, Vec<Arc<[f64]>>) = if g.kind.is_grid() {
+        let (mut dims, mut coords, grid_strides) = if g.kind.is_grid() {
             let mut axes: Vec<(Dim, &[i32])> =
                 vec![(Dim::Inline, &g.inlines), (Dim::Crossline, &g.crosslines)];
             if g.offsets.len() > 1 && g.inlines.len() * g.crosslines.len() != n {
@@ -322,16 +424,24 @@ impl<R: ReadAt + 'static> Source<R> {
                     "grid of {cells} cells for {n} traces"
                 )));
             }
-            // Build the core index now, on rayon, so the first plane does not pay for it.
-            file.trace_index();
+            let strides = compute_grid_strides(g, axes.len(), n);
+            if strides.is_none() {
+                // Build the core index now, on rayon, so the first plane does not pay for it.
+                file.trace_index();
+            }
             (
                 axes.iter().map(|(d, _)| *d).collect(),
                 axes.iter()
                     .map(|(_, l)| l.iter().map(|v| f64::from(*v)).collect())
                     .collect(),
+                strides,
             )
         } else {
-            (vec![Dim::Trace], vec![(0..n).map(|t| t as f64).collect()])
+            (
+                vec![Dim::Trace],
+                vec![(0..n).map(|t| t as f64).collect()],
+                None,
+            )
         };
         dims.push(Dim::Time);
         coords.push(
@@ -344,6 +454,7 @@ impl<R: ReadAt + 'static> Source<R> {
             dims,
             coords,
             decoder,
+            grid_strides,
             delay_us,
             interval_us,
         })
@@ -406,10 +517,18 @@ impl<R: ReadAt + 'static> Source<R> {
     }
 
     /// Trace at horizontal positions `pos` (one per horizontal dim, in order),
-    /// or `u32::MAX` for an empty slot. A grid cell is looked up in the core's
-    /// `(inline, crossline)` index; on a pre-stack grid the offset picks one of
-    /// that pair's traces.
+    /// or `u32::MAX` for an empty slot. A complete sorted grid resolves in O(1)
+    /// via its axis strides; otherwise falls back to the core's `(inline, crossline)`
+    /// index.
+    #[inline]
     pub(crate) fn trace_at(&self, pos: &[usize]) -> u32 {
+        if let Some(strides) = self.grid_strides {
+            let mut t = pos[0] * strides[0] + pos[1] * strides[1];
+            if let Some(&k) = pos.get(2) {
+                t += k * strides[2];
+            }
+            return t as u32;
+        }
         if self.dims[0] == Dim::Trace {
             return pos[0] as u32;
         }
@@ -556,6 +675,84 @@ mod tests {
             )
             .unwrap();
             assert_eq!(out[0], want);
+        }
+    }
+
+    #[test]
+    fn stack_chunked_decode_spans_multiple_chunks() {
+        let n = 600usize;
+        let want: Vec<i16> = (0..n).map(|i| (i as i16).wrapping_mul(37) - 9000).collect();
+        let mut bytes = Vec::with_capacity(n * 2);
+        for &v in &want {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut out32 = vec![0f32; n];
+        decode(
+            &bytes,
+            SampleFormat::Int16,
+            Endian::Big,
+            None,
+            DecodeOut::F32(&mut out32),
+        )
+        .unwrap();
+        let mut out64 = vec![0f64; n];
+        decode(
+            &bytes,
+            SampleFormat::Int16,
+            Endian::Big,
+            None,
+            DecodeOut::F64(&mut out64),
+        )
+        .unwrap();
+        for i in 0..n {
+            assert_eq!(out32[i], f32::from(want[i]));
+            assert_eq!(out64[i], f64::from(want[i]));
+        }
+    }
+
+    #[test]
+    fn grid_strides_match_all_2d_and_3d_axis_permutations() {
+        use segyrs::{Axis, Geometry, GeometryKind};
+
+        let make_geom = |axes: Vec<Axis>, nil: usize, nxl: usize, noff: usize| Geometry {
+            kind: match axes[0] {
+                Axis::Inline => GeometryKind::InlineMajor,
+                Axis::Crossline => GeometryKind::CrosslineMajor,
+                Axis::Offset => GeometryKind::OffsetMajor,
+            },
+            inline_byte: 189,
+            crossline_byte: 193,
+            offset_byte: 37,
+            inlines: (0..nil as i32).collect(),
+            crosslines: (0..nxl as i32).collect(),
+            offsets: (0..noff as i32).collect(),
+            axes,
+            duplicate: None,
+            missing_pairs: Vec::new(),
+        };
+
+        // 2D permutations
+        for (axes, want) in [
+            (vec![Axis::Inline, Axis::Crossline], [7, 1, 0]),
+            (vec![Axis::Crossline, Axis::Inline], [1, 5, 0]),
+        ] {
+            let g = make_geom(axes, 5, 7, 1);
+            assert_eq!(compute_grid_strides(&g, 2, 35), Some(want));
+        }
+
+        // All 6 3D permutations
+        let (nil, nxl, noff) = (3usize, 4usize, 5usize);
+        let perms = [
+            ([Axis::Inline, Axis::Crossline, Axis::Offset], [20, 5, 1]),
+            ([Axis::Inline, Axis::Offset, Axis::Crossline], [20, 1, 4]),
+            ([Axis::Crossline, Axis::Inline, Axis::Offset], [5, 15, 1]),
+            ([Axis::Crossline, Axis::Offset, Axis::Inline], [1, 15, 3]),
+            ([Axis::Offset, Axis::Inline, Axis::Crossline], [4, 1, 12]),
+            ([Axis::Offset, Axis::Crossline, Axis::Inline], [1, 3, 12]),
+        ];
+        for (axes, want) in perms {
+            let g = make_geom(axes.to_vec(), nil, nxl, noff);
+            assert_eq!(compute_grid_strides(&g, 3, nil * nxl * noff), Some(want));
         }
     }
 }

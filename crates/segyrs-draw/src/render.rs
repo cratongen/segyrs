@@ -7,7 +7,7 @@ use segyrs::{apply_scalar, ReadAt};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::clip::usable;
-use crate::color::{lut_index, Polarity, Style, Wiggle};
+use crate::color::{lut_index, map_row_rgba, map_values_rgba, Polarity, Style, Wiggle};
 use crate::font;
 use crate::plane::{fmt_num, PlaneSpec, Section};
 use crate::source::{Dim, Source};
@@ -47,6 +47,18 @@ impl Image {
         }
     }
 
+    /// Allocate a zero-filled image buffer (OS zero pages for large frames) so
+    /// the parallel renderer can initialize margins and plot pixels in one pass.
+    fn new_zeroed(pw: usize, ph: usize) -> Self {
+        let (ml, mr, mt, mb) = MARGINS;
+        let (width, height) = (pw + ml + mr, ph + mt + mb);
+        Self {
+            width,
+            height,
+            rgba: vec![0; width * height * 4],
+        }
+    }
+
     fn put(&mut self, x: i64, y: i64, c: [u8; 4]) {
         if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height {
             let i = (y as usize * self.width + x as usize) * 4;
@@ -60,7 +72,7 @@ impl Image {
 
     /// Encode as an 8-bit RGBA PNG.
     pub fn to_png(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.rgba.len() / 4);
         {
             let mut enc = png::Encoder::new(&mut out, self.width as u32, self.height as u32);
             enc.set_color(png::ColorType::Rgba);
@@ -118,29 +130,232 @@ pub fn render(section: &Section, style: &Style) -> Image {
     )
 }
 
+#[inline]
+fn fill_line_margins(line: &mut [u8], ml: usize, pw: usize) {
+    line[..ml * 4].fill(255);
+    line[(ml + pw) * 4..].fill(255);
+}
+
+#[inline]
+fn expand_mapped_row(
+    mapped: &[[u8; 4]],
+    cols: &[usize],
+    plot: &mut [u8],
+    has_nan: bool,
+    py: usize,
+) {
+    if !has_nan {
+        for (&col, out_px) in cols.iter().zip(plot.chunks_exact_mut(4)) {
+            out_px.copy_from_slice(&mapped[col]);
+        }
+    } else {
+        for (px, (&col, out_px)) in cols.iter().zip(plot.chunks_exact_mut(4)).enumerate() {
+            let c = mapped[col];
+            if c[3] == 0 {
+                out_px.copy_from_slice(&HATCH[((px + py) / 4) & 1]);
+            } else {
+                out_px.copy_from_slice(&c);
+            }
+        }
+    }
+}
+
 fn render_inner(section: &Section, style: &Style, clip: f32, note: Option<&str>) -> Image {
     let (pw, ph) = section.pixels;
     let (ml, _, mt, _) = MARGINS;
-    let mut img = Image::new(pw, ph);
+    let mut img = Image::new_zeroed(pw, ph);
     let stride = img.width * 4;
-    let cols: Vec<usize> = (0..pw).map(|px| px * section.width / pw).collect();
+    img.rgba[..mt * stride].fill(255);
+    img.rgba[(mt + ph) * stride..].fill(255);
+
+    let plot_band = &mut img.rgba[mt * stride..(mt + ph) * stride];
+    let sw = section.width;
+    let sh = section.height;
     let lut = style.colormap.lut();
-    img.rgba[mt * stride..(mt + ph) * stride]
-        .par_chunks_mut(stride)
-        .enumerate()
-        .for_each(|(py, line)| {
-            let row = py * section.height / ph;
-            let src = &section.values[row * section.width..(row + 1) * section.width];
-            for (px, &col) in cols.iter().enumerate() {
-                let c = match lut_index(src[col], clip, style.polarity) {
-                    Some(_) if !style.density => [255, 255, 255, 255],
-                    Some(i) => lut[i as usize],
-                    None => HATCH[((px + py) / 4) % 2],
-                };
-                let o = (ml + px) * 4;
-                line[o..o + 4].copy_from_slice(&c);
-            }
-        });
+
+    if pw == 0 || ph == 0 || sw == 0 || sh == 0 {
+        plot_band.fill(255);
+    } else if !style.density {
+        if sw == pw {
+            plot_band
+                .par_chunks_exact_mut(stride)
+                .enumerate()
+                .for_each(|(py, line)| {
+                    line.fill(255);
+                    let row = if sh == ph { py } else { py * sh / ph };
+                    let src = &section.values[row * sw..(row + 1) * sw];
+                    let plot = &mut line[ml * 4..(ml + pw) * 4];
+                    for (px, (&v, out_px)) in src.iter().zip(plot.chunks_exact_mut(4)).enumerate() {
+                        if v.is_nan() {
+                            out_px.copy_from_slice(&HATCH[((px + py) / 4) & 1]);
+                        }
+                    }
+                });
+        } else {
+            let cols: Vec<usize> = (0..pw).map(|px| px * sw / pw).collect();
+            plot_band
+                .par_chunks_exact_mut(stride)
+                .enumerate()
+                .for_each(|(py, line)| {
+                    line.fill(255);
+                    let row = if sh == ph { py } else { py * sh / ph };
+                    let src = &section.values[row * sw..(row + 1) * sw];
+                    let plot = &mut line[ml * 4..(ml + pw) * 4];
+                    for (px, (&col, out_px)) in
+                        cols.iter().zip(plot.chunks_exact_mut(4)).enumerate()
+                    {
+                        if src[col].is_nan() {
+                            out_px.copy_from_slice(&HATCH[((px + py) / 4) & 1]);
+                        }
+                    }
+                });
+        }
+    } else if sh < ph {
+        // Vertical upsampling: partition scanlines into disjoint bands per unique source row
+        // so non-NaN rows render once and duplicate via memcpy.
+        let mut bands: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(sh);
+        let mut rest = plot_band;
+        for row in 0..sh {
+            let py_start = (row as u128 * ph as u128).div_ceil(sh as u128) as usize;
+            let py_end = ((row as u128 + 1) * ph as u128).div_ceil(sh as u128) as usize;
+            let (band, tail) = rest.split_at_mut((py_end - py_start) * stride);
+            bands.push((row, py_start, band));
+            rest = tail;
+        }
+        if sw == pw {
+            bands.into_par_iter().for_each(|(row, py_start, band)| {
+                let src = &section.values[row * sw..(row + 1) * sw];
+                let (first, tail) = band.split_at_mut(stride);
+                fill_line_margins(first, ml, pw);
+                let has_nan = map_row_rgba(
+                    src,
+                    &mut first[ml * 4..(ml + pw) * 4],
+                    clip,
+                    style.polarity,
+                    lut,
+                    &HATCH,
+                    py_start,
+                );
+                for (off, dst_line) in tail.chunks_exact_mut(stride).enumerate() {
+                    dst_line.copy_from_slice(first);
+                    if has_nan {
+                        let py = py_start + 1 + off;
+                        let plot = &mut dst_line[ml * 4..(ml + pw) * 4];
+                        for (px, (&v, out_px)) in
+                            src.iter().zip(plot.chunks_exact_mut(4)).enumerate()
+                        {
+                            if v.is_nan() {
+                                out_px.copy_from_slice(&HATCH[((px + py) / 4) & 1]);
+                            }
+                        }
+                    }
+                }
+            });
+        } else if sw < pw {
+            let cols: Vec<usize> = (0..pw).map(|px| px * sw / pw).collect();
+            bands.into_par_iter().for_each_init(
+                || vec![[0u8; 4]; sw],
+                |mapped, (row, py_start, band)| {
+                    let src = &section.values[row * sw..(row + 1) * sw];
+                    let has_nan = map_values_rgba(src, mapped, clip, style.polarity, lut);
+                    let (first, tail) = band.split_at_mut(stride);
+                    fill_line_margins(first, ml, pw);
+                    expand_mapped_row(
+                        mapped,
+                        &cols,
+                        &mut first[ml * 4..(ml + pw) * 4],
+                        has_nan,
+                        py_start,
+                    );
+                    for (off, dst_line) in tail.chunks_exact_mut(stride).enumerate() {
+                        dst_line.copy_from_slice(first);
+                        if has_nan {
+                            let py = py_start + 1 + off;
+                            let plot = &mut dst_line[ml * 4..(ml + pw) * 4];
+                            for (px, (&col, out_px)) in
+                                cols.iter().zip(plot.chunks_exact_mut(4)).enumerate()
+                            {
+                                if mapped[col][3] == 0 {
+                                    out_px.copy_from_slice(&HATCH[((px + py) / 4) & 1]);
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+        } else {
+            let cols: Vec<usize> = (0..pw).map(|px| px * sw / pw).collect();
+            bands.into_par_iter().for_each(|(row, py_start, band)| {
+                let src = &section.values[row * sw..(row + 1) * sw];
+                for (off, line) in band.chunks_exact_mut(stride).enumerate() {
+                    let py = py_start + off;
+                    fill_line_margins(line, ml, pw);
+                    let plot = &mut line[ml * 4..(ml + pw) * 4];
+                    for (px, (&col, out_px)) in
+                        cols.iter().zip(plot.chunks_exact_mut(4)).enumerate()
+                    {
+                        let c = match lut_index(src[col], clip, style.polarity) {
+                            Some(i) => lut[i as usize],
+                            None => HATCH[((px + py) / 4) & 1],
+                        };
+                        out_px.copy_from_slice(&c);
+                    }
+                }
+            });
+        }
+    } else if sw == pw {
+        plot_band
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(py, line)| {
+                fill_line_margins(line, ml, pw);
+                let row = if sh == ph { py } else { py * sh / ph };
+                let src = &section.values[row * sw..(row + 1) * sw];
+                map_row_rgba(
+                    src,
+                    &mut line[ml * 4..(ml + pw) * 4],
+                    clip,
+                    style.polarity,
+                    lut,
+                    &HATCH,
+                    py,
+                );
+            });
+    } else if sw < pw {
+        let cols: Vec<usize> = (0..pw).map(|px| px * sw / pw).collect();
+        plot_band
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each_init(
+                || vec![[0u8; 4]; sw],
+                |mapped, (py, line)| {
+                    fill_line_margins(line, ml, pw);
+                    let row = if sh == ph { py } else { py * sh / ph };
+                    let src = &section.values[row * sw..(row + 1) * sw];
+                    let has_nan = map_values_rgba(src, mapped, clip, style.polarity, lut);
+                    expand_mapped_row(mapped, &cols, &mut line[ml * 4..(ml + pw) * 4], has_nan, py);
+                },
+            );
+    } else {
+        let cols: Vec<usize> = (0..pw).map(|px| px * sw / pw).collect();
+        plot_band
+            .par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(py, line)| {
+                fill_line_margins(line, ml, pw);
+                let row = if sh == ph { py } else { py * sh / ph };
+                let src = &section.values[row * sw..(row + 1) * sw];
+                let plot = &mut line[ml * 4..(ml + pw) * 4];
+                for (px, (&col, out_px)) in cols.iter().zip(plot.chunks_exact_mut(4)).enumerate() {
+                    let c = match lut_index(src[col], clip, style.polarity) {
+                        Some(i) => lut[i as usize],
+                        None => HATCH[((px + py) / 4) & 1],
+                    };
+                    out_px.copy_from_slice(&c);
+                }
+            });
+    }
+
     if style.wiggle != Wiggle::Off {
         draw_wiggles(&mut img, section, style, clip);
     }
@@ -190,12 +405,35 @@ pub fn wiggle_note(section: &Section, style: &Style) -> Option<String> {
     (every > 1).then(|| format!("wiggle_every={every}: one trace in {every}"))
 }
 
+/// Exact `x / 255` for all `x` in `0..=65025` (max `255 * 255`).
+#[inline]
+fn div_255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
+}
+
+#[inline]
+fn composite_pixels(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let a = u32::from(s[3]);
+        if a == 0 {
+            continue;
+        }
+        let inv_a = 255 - a;
+        for (dc, &sc) in d[..3].iter_mut().zip(&s[..3]) {
+            *dc = (u32::from(sc) + div_255(u32::from(*dc) * inv_a)).min(255) as u8;
+        }
+    }
+}
+
 /// Wiggle (and variable area) per trace, only when each trace owns at least
 /// [`WIGGLE_MIN_SPACING`] pixels and the grid is one column per trace.
 fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
     let Some(traces) = &s.column_traces else {
         return;
     };
+    if s.height == 0 {
+        return;
+    }
     let (pw, ph) = s.pixels;
     let spacing = pw as f32 / s.width as f32;
     if spacing < WIGGLE_MIN_SPACING {
@@ -213,27 +451,30 @@ fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
         width: 1.0,
         ..Stroke::default()
     };
-    let row_y = |r: usize| (r as f32 + 0.5) * ph as f32 / s.height as f32;
+    let row_y: Vec<f32> = (0..s.height)
+        .map(|r| (r as f32 + 0.5) * ph as f32 / s.height as f32)
+        .collect();
+    let mut dx = vec![0.0f32; s.height];
     for (c, t) in traces.iter().enumerate() {
         if t.is_none() {
             continue;
         }
         let xc = (c as f32 + 0.5) * spacing;
-        let dx: Vec<f32> = (0..s.height)
-            .map(|r| wiggle_displacement(s.value(c, r), clip, exc, flip))
-            .collect();
+        for (r, d) in dx.iter_mut().enumerate() {
+            *d = wiggle_displacement(s.values[r * s.width + c], clip, exc, flip);
+        }
         if style.wiggle == Wiggle::Area {
             // Positive lobes, with the zero crossings interpolated.
-            let mut pb = PathBuilder::new();
-            pb.move_to(xc, row_y(0));
+            let mut pb = PathBuilder::with_capacity(2 * s.height + 3, 2 * s.height + 2);
+            pb.move_to(xc, row_y[0]);
             for r in 0..s.height {
                 if r > 0 && (dx[r - 1] > 0.0) != (dx[r] > 0.0) {
                     let f = dx[r - 1] / (dx[r - 1] - dx[r]);
-                    pb.line_to(xc, row_y(r - 1) + f * (row_y(r) - row_y(r - 1)));
+                    pb.line_to(xc, row_y[r - 1] + f * (row_y[r] - row_y[r - 1]));
                 }
-                pb.line_to(xc + dx[r].max(0.0), row_y(r));
+                pb.line_to(xc + dx[r].max(0.0), row_y[r]);
             }
-            pb.line_to(xc, row_y(s.height - 1));
+            pb.line_to(xc, row_y[s.height - 1]);
             pb.close();
             if let Some(path) = pb.finish() {
                 pm.fill_path(
@@ -245,30 +486,43 @@ fn draw_wiggles(img: &mut Image, s: &Section, style: &Style, clip: f32) {
                 );
             }
         }
-        let mut pb = PathBuilder::new();
-        pb.move_to(xc + dx[0], row_y(0));
+        let cap = s.height.max(2);
+        let mut pb = PathBuilder::with_capacity(cap, cap);
+        pb.move_to(xc + dx[0], row_y[0]);
         for (r, &d) in dx.iter().enumerate().skip(1) {
-            pb.line_to(xc + d, row_y(r));
+            pb.line_to(xc + d, row_y[r]);
         }
         if s.height == 1 {
-            pb.line_to(xc + dx[0], row_y(0) + 1.0);
+            pb.line_to(xc + dx[0], row_y[0] + 1.0);
         }
         if let Some(path) = pb.finish() {
             pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
-    // Composite the premultiplied pixmap over the plot area.
+    // Composite the premultiplied pixmap over the plot area in parallel,
+    // skipping transparent 8-pixel (32-byte) spans.
     let (ml, _, mt, _) = MARGINS;
-    for (idx, px) in pm.data().chunks_exact(4).enumerate() {
-        let a = u32::from(px[3]);
-        if a == 0 {
-            continue;
-        }
-        let di = ((mt + idx / pw) * img.width + ml + idx % pw) * 4;
-        for (dst, &src) in img.rgba[di..di + 3].iter_mut().zip(&px[..3]) {
-            *dst = (u32::from(src) + u32::from(*dst) * (255 - a) / 255).min(255) as u8;
-        }
-    }
+    let dst_stride = img.width * 4;
+    let src_stride = pw * 4;
+    img.rgba[mt * dst_stride..(mt + ph) * dst_stride]
+        .par_chunks_exact_mut(dst_stride)
+        .zip(pm.data().par_chunks_exact(src_stride))
+        .for_each(|(dst_line, src_line)| {
+            let dst_plot = &mut dst_line[ml * 4..(ml + pw) * 4];
+            let mut dst_chunks = dst_plot.chunks_exact_mut(32);
+            let mut src_chunks = src_line.chunks_exact(32);
+            for (d32, s32) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+                let any = u64::from_ne_bytes(s32[0..8].try_into().unwrap())
+                    | u64::from_ne_bytes(s32[8..16].try_into().unwrap())
+                    | u64::from_ne_bytes(s32[16..24].try_into().unwrap())
+                    | u64::from_ne_bytes(s32[24..32].try_into().unwrap());
+                if any == 0 {
+                    continue;
+                }
+                composite_pixels(d32, s32);
+            }
+            composite_pixels(dst_chunks.into_remainder(), src_chunks.remainder());
+        });
 }
 
 fn draw_chrome(img: &mut Image, pw: usize, ph: usize, title: &str, x_name: &str, y_name: &str) {
@@ -533,23 +787,43 @@ pub fn map_image<R: ReadAt + 'static>(source: &Source<R>, pw: usize, ph: usize) 
         return Err(Error::Empty("pixel grid has no pixels"));
     }
     let f = source.file();
-    let scaled = |vals: &[i32]| -> Vec<f64> {
-        vals.iter()
-            .zip(f.scalco())
-            .map(|(&v, &s)| apply_scalar(v, s))
-            .collect()
-    };
-    let (xs, ys) = (scaled(f.cdp_x()), scaled(f.cdp_y()));
-    if xs.is_empty() {
+    let (cdp_x, cdp_y, scalco) = (f.cdp_x(), f.cdp_y(), f.scalco());
+    let n = cdp_x.len().min(cdp_y.len()).min(scalco.len());
+    if n == 0 {
         return Err(Error::Empty("no traces to map"));
     }
-    let span = |v: &[f64]| {
-        (
-            v.iter().copied().fold(f64::INFINITY, f64::min),
-            v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    let (x0, x1, y0, y1) = (0..n)
+        .into_par_iter()
+        .with_min_len(16_384)
+        .fold(
+            || {
+                (
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                )
+            },
+            |(x0, x1, y0, y1), i| {
+                let s = scalco[i];
+                let x = apply_scalar(cdp_x[i], s);
+                let y = apply_scalar(cdp_y[i], s);
+                (x0.min(x), x1.max(x), y0.min(y), y1.max(y))
+            },
         )
-    };
-    let ((x0, x1), (y0, y1)) = (span(&xs), span(&ys));
+        .reduce(
+            || {
+                (
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                )
+            },
+            |(ax0, ax1, ay0, ay1), (bx0, bx1, by0, by1)| {
+                (ax0.min(bx0), ax1.max(bx1), ay0.min(by0), ay1.max(by1))
+            },
+        );
     let pad = 0.05 * (x1 - x0).max(y1 - y0).max(1.0);
     let scale = (pw as f64 / (x1 - x0 + 2.0 * pad)).min(ph as f64 / (y1 - y0 + 2.0 * pad));
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -557,7 +831,9 @@ pub fn map_image<R: ReadAt + 'static>(source: &Source<R>, pw: usize, ph: usize) 
     let to_y = move |v: f64| ph as f64 / 2.0 - (v - cy) * scale;
     let (ml, _, mt, _) = MARGINS;
     let mut img = Image::new(pw, ph);
-    for (&x, &y) in xs.iter().zip(&ys) {
+    for ((&raw_x, &raw_y), &s) in cdp_x[..n].iter().zip(&cdp_y[..n]).zip(&scalco[..n]) {
+        let x = apply_scalar(raw_x, s);
+        let y = apply_scalar(raw_y, s);
         let (px, py) = (to_x(x) as i64, to_y(y) as i64);
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -572,7 +848,7 @@ pub fn map_image<R: ReadAt + 'static>(source: &Source<R>, pw: usize, ph: usize) 
         &mut img,
         pw,
         ph,
-        &format!("map of {} traces (headers only)", xs.len()),
+        &format!("map of {n} traces (headers only)"),
         "cdp_x",
         "cdp_y",
     );
@@ -610,5 +886,105 @@ mod tests {
         let dec = [4.0, 3.0, 2.0, 1.0];
         assert_eq!(label_pixel(&dec, 4.0, 400), Some(50.0));
         assert_eq!(label_pixel(&dec, 0.0, 400), None);
+    }
+
+    #[test]
+    fn div_255_is_exact_over_full_alpha_product_range() {
+        for x in 0..=65_025u32 {
+            assert_eq!(div_255(x), x / 255, "x={x}");
+        }
+    }
+
+    #[test]
+    fn render_fast_paths_match_scalar_reference_pixel_for_pixel() {
+        use crate::color::Colormap;
+        use crate::plane::Axis;
+
+        fn reference_plot(section: &Section, style: &Style, clip: f32) -> Vec<u8> {
+            let (pw, ph) = section.pixels;
+            let (ml, _, mt, _) = MARGINS;
+            let mut img = Image::new(pw, ph);
+            let stride = img.width * 4;
+            let lut = style.colormap.lut();
+            for py in 0..ph {
+                let row = py * section.height / ph;
+                let src = &section.values[row * section.width..(row + 1) * section.width];
+                for px in 0..pw {
+                    let col = px * section.width / pw;
+                    let c = match lut_index(src[col], clip, style.polarity) {
+                        Some(_) if !style.density => [255, 255, 255, 255],
+                        Some(i) => lut[i as usize],
+                        None => HATCH[((px + py) / 4) % 2],
+                    };
+                    let o = (mt + py) * stride + (ml + px) * 4;
+                    img.rgba[o..o + 4].copy_from_slice(&c);
+                }
+            }
+            img.rgba
+        }
+
+        for &(sw, sh, pw, ph) in &[
+            (19usize, 13usize, 19usize, 13usize), // 1:1 contiguous
+            (7, 5, 25, 19),                       // horizontal + vertical upsampling
+            (19, 5, 19, 17),                      // 1:1 horizontal + vertical upsampling
+            (7, 13, 25, 13),                      // horizontal upsampling + 1:1 vertical
+        ] {
+            for &with_nans in &[false, true] {
+                let values: Vec<f32> = (0..sw * sh)
+                    .map(|i| {
+                        if with_nans && i % 11 == 3 {
+                            f32::NAN
+                        } else {
+                            ((i as f32 * 0.37) % 3.0) - 1.5
+                        }
+                    })
+                    .collect();
+                let sec = Section {
+                    width: sw,
+                    height: sh,
+                    values,
+                    x: Axis {
+                        dim: Dim::Crossline,
+                        name: "crossline".into(),
+                        labels: (0..sw).map(|i| i as f64).collect(),
+                        bins: sw,
+                    },
+                    y: Axis {
+                        dim: Dim::Time,
+                        name: "time (ms)".into(),
+                        labels: (0..sh).map(|i| i as f64 * 4.0).collect(),
+                        bins: sh,
+                    },
+                    fixed: vec![],
+                    pixels: (pw, ph),
+                    p98: Some(1.0),
+                    column_traces: None,
+                    traces_read: sw,
+                };
+                for density in [true, false] {
+                    for polarity in [Polarity::Normal, Polarity::Reversed] {
+                        let style = Style {
+                            colormap: Colormap::Seismic,
+                            polarity,
+                            density,
+                            ..Style::default()
+                        };
+                        let img = render_inner(&sec, &style, 1.0, None);
+                        let want = reference_plot(&sec, &style, 1.0);
+                        let (ml, _, mt, _) = MARGINS;
+                        let stride = img.width * 4;
+                        // Compare every pixel of the plot area bit-for-bit.
+                        for py in 0..ph {
+                            let a = (mt + py) * stride + ml * 4;
+                            assert_eq!(
+                                &img.rgba[a..a + pw * 4],
+                                &want[a..a + pw * 4],
+                                "sw={sw} sh={sh} pw={pw} ph={ph} nans={with_nans} density={density} pol={polarity:?} py={py}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

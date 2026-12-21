@@ -106,6 +106,12 @@ pub(crate) fn bin_range(n: usize, bins: usize, b: usize) -> Range<usize> {
     lo..hi
 }
 
+fn bin_edges(n: usize, bins: usize) -> Vec<usize> {
+    (0..=bins)
+        .map(|b| (b as u128 * n as u128 / bins as u128) as usize)
+        .collect()
+}
+
 /// A fixed dim of the drawn plane, by position and coordinate.
 #[derive(Clone, Debug)]
 pub struct Fixed {
@@ -197,6 +203,139 @@ fn max_abs(acc: f32, v: f32) -> f32 {
     } else {
         acc
     }
+}
+
+/// Replace any non-finite (`±inf`, `NaN`) elements in `col` with `f32::NAN`,
+/// preserving every finite bit pattern (including `-0.0` and subnormals).
+fn sanitize_non_finite_inplace(col: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was just verified.
+        unsafe { sanitize_non_finite_avx2(col) };
+        return;
+    }
+    for v in col {
+        if !v.is_finite() {
+            *v = f32::NAN;
+        }
+    }
+}
+
+/// Element-wise `col[i] = max_abs(col[i], src[i])`.
+/// Caller must maintain the invariant that `col` contains no infinities (only finite values or NaN).
+fn max_abs_slice(col: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(col.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was just verified, `col.len() == src.len()`,
+        // and `col` holds only finite values or NaN.
+        unsafe { max_abs_slice_avx2(col, src) };
+        return;
+    }
+    for (c, &v) in col.iter_mut().zip(src.iter()) {
+        *c = max_abs(*c, v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must guarantee AVX2 CPU support.
+unsafe fn sanitize_non_finite_avx2(col: &mut [f32]) {
+    use std::arch::x86_64::*;
+
+    let abs_mask = _mm256_set1_epi32(0x7fff_ffff_u32 as i32);
+    let inf_bits = _mm256_set1_epi32(0x7f80_0000_u32 as i32);
+    let nan_vec = _mm256_set1_ps(f32::NAN);
+
+    let n = col.len();
+    let chunks = n / 8;
+    for chunk in 0..chunks {
+        let ptr = col.as_mut_ptr().add(chunk * 8);
+        let v = _mm256_loadu_ps(ptr);
+        let v_abs = _mm256_and_si256(_mm256_castps_si256(v), abs_mask);
+        let v_finite = _mm256_cmpgt_epi32(inf_bits, v_abs);
+        let v_finite_ps = _mm256_castsi256_ps(v_finite);
+        if _mm256_movemask_ps(v_finite_ps) != 0xff {
+            let out = _mm256_blendv_ps(nan_vec, v, v_finite_ps);
+            _mm256_storeu_ps(ptr, out);
+        }
+    }
+    for v in &mut col[chunks * 8..] {
+        if !v.is_finite() {
+            *v = f32::NAN;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must guarantee AVX2 CPU support, `col.len() == src.len()`,
+/// and that `col` contains no infinities (only finite values or NaN).
+unsafe fn max_abs_slice_avx2(col: &mut [f32], src: &[f32]) {
+    use std::arch::x86_64::*;
+
+    let abs_mask = _mm256_set1_epi32(0x7fff_ffff_u32 as i32);
+    let inf_bits = _mm256_set1_epi32(0x7f80_0000_u32 as i32);
+
+    let n = col.len();
+    let chunks = n / 8;
+    for chunk in 0..chunks {
+        let off = chunk * 8;
+        let c_ptr = col.as_mut_ptr().add(off);
+        let s_ptr = src.as_ptr().add(off);
+        let acc = _mm256_loadu_ps(c_ptr);
+        let v = _mm256_loadu_ps(s_ptr);
+
+        let acc_abs = _mm256_and_si256(_mm256_castps_si256(acc), abs_mask);
+        let v_abs = _mm256_and_si256(_mm256_castps_si256(v), abs_mask);
+
+        // Both `acc_abs` and `v_abs` have bit 31 cleared, so signed 32-bit
+        // comparison is exact unsigned magnitude order.
+        let v_finite = _mm256_cmpgt_epi32(inf_bits, v_abs);
+        let acc_is_nan = _mm256_cmpgt_epi32(acc_abs, inf_bits);
+        let v_gt_acc = _mm256_cmpgt_epi32(v_abs, acc_abs);
+        let take_v = _mm256_and_si256(v_finite, _mm256_or_si256(acc_is_nan, v_gt_acc));
+        let out = _mm256_blendv_ps(acc, v, _mm256_castsi256_ps(take_v));
+        _mm256_storeu_ps(c_ptr, out);
+    }
+    for (c, &v) in col[chunks * 8..].iter_mut().zip(&src[chunks * 8..]) {
+        *c = max_abs(*c, v);
+    }
+}
+
+/// Cache-blocked 32x32 transpose from column-major (`nbx` columns of `nby`) to
+/// row-major (`nby` rows of `nbx`), parallelized over row bands for large grids.
+fn transpose_col_to_row(col_major: &[f32], nbx: usize, nby: usize) -> Vec<f32> {
+    const TILE: usize = 32;
+    let mut values = vec![0.0f32; nbx * nby];
+    let transpose_band = |br: usize, dst_band: &mut [f32]| {
+        let r0 = br * TILE;
+        let rh = dst_band.len() / nbx;
+        let mut c0 = 0;
+        while c0 < nbx {
+            let cw = (nbx - c0).min(TILE);
+            for c in 0..cw {
+                let src_col = &col_major[(c0 + c) * nby + r0..(c0 + c) * nby + r0 + rh];
+                for (r, &v) in src_col.iter().enumerate() {
+                    dst_band[r * nbx + c0 + c] = v;
+                }
+            }
+            c0 += TILE;
+        }
+    };
+    if nbx * nby >= 16_384 {
+        values
+            .par_chunks_mut(TILE * nbx)
+            .enumerate()
+            .for_each(|(br, dst_band)| transpose_band(br, dst_band));
+    } else {
+        for (br, dst_band) in values.chunks_mut(TILE * nbx).enumerate() {
+            transpose_band(br, dst_band);
+        }
+    }
+    values
 }
 
 type ColumnTraces = Option<Vec<Option<u32>>>;
@@ -428,34 +567,77 @@ impl<R: ReadAt + 'static> Source<R> {
         let y = axis(yd, label_name(yd), y_labels, spec.height);
         let (nbx, nby, ny) = (x.bins, y.bins, y.labels.len());
         let span = p.yr.start..p.yr.start + (ny - 1) * ys + 1;
+        let x_edges = bin_edges(traces.len(), nbx);
+        let y_edges = bin_edges(ny, nby);
         let (d, reader) = (self.decoder, self.reader());
-        let columns: Vec<Vec<f32>> = (0..nbx)
-            .into_par_iter()
-            .map_init(
-                || (Vec::new(), vec![0f32; span.len()]),
-                |(buf, tmp), b| -> Result<Vec<f32>> {
-                    let mut col = vec![f32::NAN; nby];
-                    for &t in &traces[bin_range(traces.len(), nbx, b)] {
-                        if t == u32::MAX || !self.live(spec, t) {
-                            continue;
+        if reader.as_bytes().is_none() {
+            let ranges: Vec<Range<u64>> = traces
+                .iter()
+                .copied()
+                .filter(|&t| t != u32::MAX && self.live(spec, t))
+                .map(|t| d.byte_range(t, span.clone()))
+                .collect();
+            reader.prefetch(&ranges)?;
+        }
+        let unbinned_y = ny == nby && ys == 1;
+        let need_tmp = !(unbinned_y && nbx == traces.len());
+        let tmp_len = if need_tmp { span.len() } else { 0 };
+        let mut col_major = vec![f32::NAN; nbx * nby];
+        col_major
+            .par_chunks_exact_mut(nby)
+            .enumerate()
+            .try_for_each_init(
+                || (Vec::new(), vec![0f32; tmp_len]),
+                |(buf, tmp), (b, col)| -> Result<()> {
+                    let bin_traces = &traces[x_edges[b]..x_edges[b + 1]];
+                    if unbinned_y {
+                        let mut first = true;
+                        for &t in bin_traces {
+                            if t == u32::MAX || !self.live(spec, t) {
+                                continue;
+                            }
+                            if first {
+                                d.read(reader, t, span.clone(), buf, DecodeOut::F32(col))?;
+                                sanitize_non_finite_inplace(col);
+                                first = false;
+                            } else {
+                                d.read(reader, t, span.clone(), buf, DecodeOut::F32(tmp))?;
+                                max_abs_slice(col, tmp);
+                            }
                         }
-                        d.read(reader, t, span.clone(), buf, DecodeOut::F32(tmp))?;
-                        for (yb, c) in col.iter_mut().enumerate() {
-                            for i in bin_range(ny, nby, yb) {
-                                *c = max_abs(*c, tmp[i * ys]);
+                    } else if ys == 1 {
+                        for &t in bin_traces {
+                            if t == u32::MAX || !self.live(spec, t) {
+                                continue;
+                            }
+                            d.read(reader, t, span.clone(), buf, DecodeOut::F32(tmp))?;
+                            for (yb, c) in col.iter_mut().enumerate() {
+                                let mut acc = *c;
+                                for &v in &tmp[y_edges[yb]..y_edges[yb + 1]] {
+                                    acc = max_abs(acc, v);
+                                }
+                                *c = acc;
+                            }
+                        }
+                    } else {
+                        for &t in bin_traces {
+                            if t == u32::MAX || !self.live(spec, t) {
+                                continue;
+                            }
+                            d.read(reader, t, span.clone(), buf, DecodeOut::F32(tmp))?;
+                            for (yb, c) in col.iter_mut().enumerate() {
+                                let mut acc = *c;
+                                for i in y_edges[yb]..y_edges[yb + 1] {
+                                    acc = max_abs(acc, tmp[i * ys]);
+                                }
+                                *c = acc;
                             }
                         }
                     }
-                    Ok(col)
+                    Ok(())
                 },
-            )
-            .collect::<Result<_>>()?;
-        let mut values = vec![f32::NAN; nbx * nby];
-        for (c, col) in columns.iter().enumerate() {
-            for (r, &v) in col.iter().enumerate() {
-                values[r * nbx + c] = v;
-            }
-        }
+            )?;
+        let values = transpose_col_to_row(&col_major, nbx, nby);
         let traces_read = traces
             .iter()
             .filter(|&&t| t != u32::MAX && self.live(spec, t))
@@ -476,19 +658,38 @@ impl<R: ReadAt + 'static> Source<R> {
         let (y, y_idx) =
             self.slice_axis(p.ky, p.yr.clone(), spec.y_step, spec.height, spec.sort)?;
         let (nbx, nby) = (x.bins, y.bins);
+        let x_edges = bin_edges(x_idx.len(), nbx);
+        let y_edges = bin_edges(y_idx.len(), nby);
         let base = self.hpos(&p.fixed);
         let (d, reader) = (self.decoder, self.reader());
-        let rows: Vec<(Vec<f32>, usize)> = (0..nby)
-            .into_par_iter()
+        if reader.as_bytes().is_none() {
+            let mut pos = base.clone();
+            let mut ranges = Vec::with_capacity(y_idx.len().saturating_mul(x_idx.len()));
+            for &yi in &y_idx {
+                pos[p.ky] = yi;
+                for &xi in &x_idx {
+                    pos[p.kx] = xi;
+                    let t = self.trace_at(&pos);
+                    if t != u32::MAX && self.live(spec, t) {
+                        ranges.push(d.byte_range(t, s..s + 1));
+                    }
+                }
+            }
+            reader.prefetch(&ranges)?;
+        }
+        let mut values = vec![f32::NAN; nbx * nby];
+        let traces_read: usize = values
+            .par_chunks_exact_mut(nbx)
+            .enumerate()
             .map_init(
                 || (Vec::new(), base.clone()),
-                |(buf, pos), b| -> Result<(Vec<f32>, usize)> {
-                    let mut row = vec![f32::NAN; nbx];
+                |(buf, pos), (b, row)| -> Result<usize> {
                     let (mut read, mut one) = (0usize, [0f32]);
-                    for &yi in &y_idx[bin_range(y_idx.len(), nby, b)] {
+                    for &yi in &y_idx[y_edges[b]..y_edges[b + 1]] {
                         pos[p.ky] = yi;
                         for (xb, cell) in row.iter_mut().enumerate() {
-                            for &xi in &x_idx[bin_range(x_idx.len(), nbx, xb)] {
+                            let mut acc = *cell;
+                            for &xi in &x_idx[x_edges[xb]..x_edges[xb + 1]] {
                                 pos[p.kx] = xi;
                                 let t = self.trace_at(pos);
                                 if t == u32::MAX || !self.live(spec, t) {
@@ -496,16 +697,15 @@ impl<R: ReadAt + 'static> Source<R> {
                                 }
                                 d.read(reader, t, s..s + 1, buf, DecodeOut::F32(&mut one))?;
                                 read += 1;
-                                *cell = max_abs(*cell, one[0]);
+                                acc = max_abs(acc, one[0]);
                             }
+                            *cell = acc;
                         }
                     }
-                    Ok((row, read))
+                    Ok(read)
                 },
             )
-            .collect::<Result<_>>()?;
-        let traces_read = rows.iter().map(|(_, n)| n).sum();
-        let values: Vec<f32> = rows.into_iter().flat_map(|(r, _)| r).collect();
+            .try_reduce(|| 0usize, |a, b| Ok(a + b))?;
         Ok((values, x, y, None, traces_read))
     }
 }
@@ -541,4 +741,97 @@ fn prepare_axis<T: Copy>(
             .collect(),
         items[range].iter().copied().step_by(step).collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bin_edges_match_bin_range() {
+        for &(n, bins) in &[(1usize, 1usize), (7, 2), (100, 33), (1000, 1000)] {
+            let edges = bin_edges(n, bins);
+            assert_eq!(edges.len(), bins + 1);
+            for b in 0..bins {
+                assert_eq!(edges[b]..edges[b + 1], bin_range(n, bins, b));
+            }
+        }
+    }
+
+    #[test]
+    fn simd_max_abs_and_sanitize_match_scalar_bit_for_bit() {
+        let special = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            -5.0,
+            5.0,
+            -5.0001,
+            5.0001,
+            f32::MAX,
+            -f32::MAX,
+            1.25,
+            -1.25,
+            0.5,
+            -0.5,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0xffc0_5678),
+        ];
+        // Pairwise exhaustive coverage over all special values (361 pairs, non-multiple of 8).
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for &x in &special {
+            for &y in &special {
+                a.push(x);
+                b.push(y);
+            }
+        }
+
+        // First trace sanitize: equivalent to `max_abs(f32::NAN, a[i])`.
+        let mut got_san = a.clone();
+        sanitize_non_finite_inplace(&mut got_san);
+        let want_san: Vec<f32> = a.iter().map(|&v| max_abs(f32::NAN, v)).collect();
+        for (i, (&g, &w)) in got_san.iter().zip(&want_san).enumerate() {
+            if w.is_nan() {
+                assert!(g.is_nan(), "sanitize idx {i}: expected NaN, got {g}");
+            } else {
+                assert_eq!(g.to_bits(), w.to_bits(), "sanitize idx {i}");
+            }
+        }
+
+        // Subsequent trace max_abs_slice against scalar `max_abs`.
+        let mut got_max = got_san.clone();
+        max_abs_slice(&mut got_max, &b);
+        let want_max: Vec<f32> = want_san
+            .iter()
+            .zip(&b)
+            .map(|(&acc, &v)| max_abs(acc, v))
+            .collect();
+        for (i, (&g, &w)) in got_max.iter().zip(&want_max).enumerate() {
+            if w.is_nan() {
+                assert!(g.is_nan(), "max_abs idx {i}: expected NaN, got {g}");
+            } else {
+                assert_eq!(g.to_bits(), w.to_bits(), "max_abs idx {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_transpose_matches_naive_across_shapes() {
+        for &(nbx, nby) in &[(1usize, 1usize), (5, 7), (33, 65), (140, 130)] {
+            let col_major: Vec<f32> = (0..nbx * nby).map(|i| i as f32).collect();
+            let got = transpose_col_to_row(&col_major, nbx, nby);
+            let mut want = vec![0.0f32; nbx * nby];
+            for c in 0..nbx {
+                for r in 0..nby {
+                    want[r * nbx + c] = col_major[c * nby + r];
+                }
+            }
+            assert_eq!(got, want, "shape {nbx}x{nby}");
+        }
+    }
 }
