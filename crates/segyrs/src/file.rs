@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use crate::endian::{self, Endian};
 use crate::error::{Error, Result};
 use crate::geometry::{self, Geometry, Key, Regular, TraceIndex};
-use crate::header::{ColumnValues, HeaderColumns, HeaderDtype, HeaderField, HeaderSpec};
+use crate::header::{ColumnValues, HeaderColumns, HeaderDtype, HeaderSpec};
 use crate::index_cache::IndexCache;
 use crate::sample::{self, Gain, SampleFormat, Samples};
 use crate::text::{self, TextHeader};
@@ -147,7 +147,7 @@ enum StorageKind {
 }
 
 impl Storage {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let file = open_file(path)?;
         match map_file(&file) {
             Ok(map) => Ok(Self {
@@ -170,11 +170,11 @@ impl Storage {
         }
     }
 
-    fn byte_len(&self) -> u64 {
+    pub(crate) fn byte_len(&self) -> u64 {
         self.as_slice().len() as u64
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match &self.kind {
             StorageKind::Map(map) => map,
             StorageKind::Mem(data) => data,
@@ -372,19 +372,11 @@ macro_rules! trace_cols {
             $(pub(crate) $field: Vec<$ty>,)*
         }
 
-        struct Row {
-            $($field: $ty,)*
-        }
-
         impl TraceCols {
-            fn with_capacity(n: usize) -> Self {
+            fn zeroed(n: usize) -> Self {
                 Self {
-                    $($field: Vec::with_capacity(n),)*
+                    $($field: vec![0 as $ty; n],)*
                 }
-            }
-
-            fn push(&mut self, row: Row) {
-                $(self.$field.push(row.$field);)*
             }
         }
     };
@@ -606,57 +598,23 @@ impl<R: ReadAt> File<R> {
         scan: Scan,
         cache: Option<&IndexCache>,
     ) -> Result<Self> {
-        if len < TEXT_BYTES + BIN_BYTES {
-            return Err(Error::Truncated {
-                file_size: len,
-                need: TEXT_BYTES + BIN_BYTES,
-                context: "for the 3200-byte textual and 400-byte binary file header; \
-                          the file is cut off or is not SEG-Y"
-                    .into(),
-            });
-        }
-        let mut head = vec![0u8; HEAD_BYTES];
-        reader.read_at(0, &mut head)?;
-        let endian = choose_endian(&head, len, options)?;
-        let major = head[3500];
-        let minor = head[3501];
-        let revision = Revision::from_bytes(major, minor);
-
-        let header_code = endian::u16_at(&head, 3224, endian);
-        let format = match options.sample_format {
-            Some(fmt) => fmt,
-            None => {
-                SampleFormat::from_code(header_code).ok_or(Error::UnknownFormat(header_code))?
-            }
-        };
-        let (n_ext, data_start) = locate_text(&reader, &head, len, endian, major)?;
-        if format == SampleFormat::FixedGain && options.gain.is_none() {
-            return Err(Error::Format4NeedsGain);
-        }
-        let located = Located {
-            reader: &reader,
-            head: &head,
-            file_len: len,
-            endian,
-            major,
-            data_start,
-        };
-        let planned = plan_traces(&located, format)?;
-        let text_blocks = read_text(&reader, &head, n_ext)?;
+        let (head, parsed) = parse_head(&reader, len, options)?;
+        let format = parsed.layout.sample_format;
+        let text_blocks = read_text(&reader, &head, parsed.n_ext)?;
         let plan = ScanPlan {
-            data_start,
-            stride: stride_of(planned.header_blocks, planned.ns, planned.width),
-            header_blocks: planned.header_blocks,
-            ns: planned.ns,
-            ntraces: planned.ntraces,
-            endian,
-            major,
+            data_start: parsed.layout.data_start,
+            stride: parsed.layout.stride(),
+            header_blocks: parsed.header_blocks,
+            ns: parsed.layout.n_samples,
+            ntraces: parsed.layout.n_traces as usize,
+            endian: parsed.layout.source_endian,
+            major: parsed.major,
             keys: [
                 options.inline_byte,
                 options.crossline_byte,
                 options.offset_byte,
             ],
-            fixed: endian::u16_at(&head, 3502, endian) == 1,
+            fixed: parsed.fixed,
         };
         let assumed = if scan == Scan::Auto
             && plan.ntraces > FAST_MIN_TRACES
@@ -709,40 +667,19 @@ impl<R: ReadAt> File<R> {
         };
         reader.access_hint(AccessHint::Random);
 
-        let extended_textual_blocks = text_blocks
-            .len()
-            .saturating_sub(1)
-            .min(usize::from(u16::MAX)) as u16;
-        let layout = Layout {
-            revision,
-            sample_format: format,
-            source_endian: endian,
-            n_traces: planned.ntraces as u64,
-            n_samples: planned.ns,
-            sample_interval_us: planned.interval_us,
-            extended_textual_blocks,
-            extra_trace_header_blocks: planned
-                .header_blocks
-                .saturating_sub(1)
-                .min(u32::from(u16::MAX)) as u16,
-            data_start,
-            binary_format_code: header_code,
-            measurement_system: endian::u16_at(&head, 3254, endian),
-        };
-
         Ok(Self {
             reader,
             path: PathBuf::new(),
             gain: options.gain,
             text_blocks,
-            binary_header: head[3200..3600].to_vec(),
+            binary_header: parsed.binary_header.to_vec(),
             geometry,
             source,
             plan,
             assumed,
             verified: OnceLock::new(),
             cols,
-            layout,
+            layout: parsed.layout,
             trace_index: OnceLock::new(),
             samples_read: AtomicU64::new(0),
             readahead: Mutex::new(0),
@@ -1081,9 +1018,11 @@ impl<R: ReadAt> File<R> {
         }
         self.samples_read.fetch_add(count as u64, Ordering::Relaxed);
         let format = self.format();
+        let endian = self.endian();
+        let gain = self.gain;
         let bpw = format.width();
         let len = width * bpw;
-        let pair_odd = self.endian() == Endian::Pair && bpw % 2 == 1;
+        let pair_odd = endian == Endian::Pair && bpw % 2 == 1;
         let trace_bytes = ns * bpw;
         let rel_lo = start * bpw;
         let rel_hi = stop * bpw;
@@ -1091,49 +1030,94 @@ impl<R: ReadAt> File<R> {
         let even_hi = rel_hi.saturating_add(rel_hi & 1).min(trace_bytes);
         let wide_len = even_hi - even_lo;
         let skip = rel_lo - even_lo;
-        let decode = |trace: u64, dst: sample::SamplesMut<'_>| -> Result<()> {
-            let base = self.sample_offset(trace as usize);
-            if pair_odd {
-                let off = base + even_lo as u64;
-                let mut wide = vec![0u8; wide_len];
-                match self.reader.as_bytes() {
+        let all = self.reader.as_bytes();
+        let in_bounds = all.is_some_and(|bytes| {
+            if self.plan.ntraces == 0 {
+                return true;
+            }
+            let tail = if pair_odd { even_hi } else { rel_hi } as u64;
+            let last_end = self.sample_offset(self.plan.ntraces - 1) + tail;
+            usize::try_from(last_end)
+                .ok()
+                .is_some_and(|e| e <= bytes.len())
+        });
+        let scratch_len = if pair_odd {
+            wide_len
+        } else if all.is_none() {
+            len
+        } else {
+            0
+        };
+        let decode_one =
+            |trace: u64, scratch: &mut Vec<u8>, dst: sample::SamplesMut<'_>| -> Result<()> {
+                let base = self.sample_offset(trace as usize);
+                if pair_odd {
+                    let off = base + even_lo as u64;
+                    match all {
+                        Some(all) if in_bounds => {
+                            let lo = off as usize;
+                            scratch.copy_from_slice(&all[lo..lo + wide_len]);
+                        }
+                        Some(all) => {
+                            let lo = off as usize;
+                            let bytes = all.get(lo..lo + wide_len).ok_or_else(|| {
+                                io_err(ErrorKind::UnexpectedEof, "read past end of file")
+                            })?;
+                            scratch.copy_from_slice(bytes);
+                        }
+                        None => self.reader.read_at(off, scratch)?,
+                    }
+                    endian::pair_swap(scratch);
+                    sample::decode_into(&scratch[skip..skip + len], format, Endian::Big, gain, dst);
+                    return Ok(());
+                }
+                let off = base + rel_lo as u64;
+                match all {
+                    Some(all) if in_bounds => {
+                        let lo = off as usize;
+                        sample::decode_into(&all[lo..lo + len], format, endian, gain, dst);
+                    }
                     Some(all) => {
                         let lo = off as usize;
-                        let bytes = all.get(lo..lo + wide_len).ok_or_else(|| {
+                        let bytes = all.get(lo..lo + len).ok_or_else(|| {
                             io_err(ErrorKind::UnexpectedEof, "read past end of file")
                         })?;
-                        wide.copy_from_slice(bytes);
+                        sample::decode_into(bytes, format, endian, gain, dst);
                     }
-                    None => self.reader.read_at(off, &mut wide)?,
+                    None => {
+                        self.reader.read_at(off, scratch)?;
+                        sample::decode_into(scratch, format, endian, gain, dst);
+                    }
                 }
-                endian::pair_swap(&mut wide);
-                sample::decode_into(&wide[skip..skip + len], format, Endian::Big, self.gain, dst);
-                return Ok(());
-            }
-            let off = base + rel_lo as u64;
-            match self.reader.as_bytes() {
-                Some(all) => {
-                    let lo = off as usize;
-                    let bytes = all
-                        .get(lo..lo + len)
-                        .ok_or_else(|| io_err(ErrorKind::UnexpectedEof, "read past end of file"))?;
-                    sample::decode_into(bytes, format, self.endian(), self.gain, dst);
-                }
-                None => {
-                    let mut buf = vec![0u8; len];
-                    self.reader.read_at(off, &mut buf)?;
-                    sample::decode_into(&buf, format, self.endian(), self.gain, dst);
-                }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
+        let sequential = count <= 1 || total.saturating_mul(bpw) < 32_768;
+        let min_len = (65_536 / len.max(1)).max(1);
         macro_rules! fill {
             ($($var:ident),*) => {
-                match &mut out {
-                    $(Samples::$var(v) => v
-                        .par_chunks_mut(width)
-                        .enumerate()
-                        .try_for_each(|(i, chunk)| decode(trace_at(i), sample::SamplesMut::$var(chunk))),)*
+                if sequential {
+                    let mut scratch = vec![0u8; scratch_len];
+                    match &mut out {
+                        $(Samples::$var(v) => v
+                            .chunks_mut(width)
+                            .enumerate()
+                            .try_for_each(|(i, chunk)| {
+                                decode_one(trace_at(i), &mut scratch, sample::SamplesMut::$var(chunk))
+                            }),)*
+                    }
+                } else {
+                    match &mut out {
+                        $(Samples::$var(v) => v
+                            .par_chunks_mut(width)
+                            .with_min_len(min_len)
+                            .enumerate()
+                            .try_for_each_init(
+                                || vec![0u8; scratch_len],
+                                |scratch, (i, chunk)| {
+                                    decode_one(trace_at(i), scratch, sample::SamplesMut::$var(chunk))
+                                },
+                            ),)*
+                    }
                 }
             };
         }
@@ -1162,56 +1146,49 @@ impl<R: ReadAt> File<R> {
                 ));
             }
         }
-        let endian = self.endian();
         let n = self.plan.ntraces;
-        let cols: Result<Vec<ColumnValues>> = spec
-            .fields
-            .par_iter()
-            .map(|field| self.header_column(field, endian, n))
-            .collect();
-        HeaderColumns::from_columns(spec.fields.clone(), cols?)
-    }
-
-    /// One header field for every trace, read in parallel straight into its column.
-    fn header_column(&self, field: &HeaderField, endian: Endian, n: usize) -> Result<ColumnValues> {
-        let width = field.dtype.width();
-        let stride = self.stride();
-        let base = self.layout.data_start + u64::from(field.byte - 1);
-        let all = self.reader.as_bytes();
-        let word = |i: usize| -> Result<[u8; 8]> {
-            let off = base + i as u64 * stride;
-            let mut raw = [0u8; 8];
-            match all {
-                Some(all) => {
-                    let lo = off as usize;
-                    let src = all
-                        .get(lo..lo + width)
-                        .ok_or_else(|| past_end("header field"))?;
-                    raw[..width].copy_from_slice(src);
-                }
-                None => self.reader.read_at(off, &mut raw[..width])?,
-            }
-            Ok(raw)
-        };
-        macro_rules! column {
-            ($variant:ident, $read:expr) => {
-                ColumnValues::$variant(
-                    (0..n)
-                        .into_par_iter()
-                        .map(|i| word(i).map(|raw| $read(&raw[..])))
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            };
+        if spec.fields.is_empty() {
+            return HeaderColumns::from_columns(Vec::new(), Vec::new());
         }
-        Ok(match field.dtype {
-            HeaderDtype::I8 => column!(I8, |r: &[u8]| r[0] as i8),
-            HeaderDtype::I16 => column!(I16, |r: &[u8]| endian::i16_at(r, 0, endian)),
-            HeaderDtype::I32 => column!(I32, |r: &[u8]| endian::i32_at(r, 0, endian)),
-            HeaderDtype::I64 => column!(I64, |r: &[u8]| endian::i64_at(r, 0, endian)),
-            HeaderDtype::U16 => column!(U16, |r: &[u8]| endian::u16_at(r, 0, endian)),
-            HeaderDtype::U32 => column!(U32, |r: &[u8]| endian::u32_at(r, 0, endian)),
-            HeaderDtype::F64 => column!(F64, |r: &[u8]| endian::f64_at(r, 0, endian)),
-        })
+        let mut cols: Vec<ColumnValues> = spec
+            .fields
+            .iter()
+            .map(|f| zero_column(f.dtype, n))
+            .collect();
+        if n == 0 {
+            return HeaderColumns::from_columns(spec.fields.clone(), cols);
+        }
+        let min_off = spec
+            .fields
+            .iter()
+            .map(|f| usize::from(f.byte - 1))
+            .min()
+            .unwrap();
+        let max_end = spec
+            .fields
+            .iter()
+            .map(|f| usize::from(f.byte - 1) + f.dtype.width())
+            .max()
+            .unwrap();
+        let rel_offs: Vec<usize> = spec
+            .fields
+            .iter()
+            .map(|f| usize::from(f.byte - 1) - min_off)
+            .collect();
+        let scan = HeaderScan {
+            data_start: self.layout.data_start,
+            stride: self.stride(),
+            n,
+            min_off,
+            read_span: max_end - min_off,
+            rel_offs: &rel_offs,
+        };
+        match self.endian() {
+            Endian::Big => scan_header_columns::<ENDIAN_BIG>(&self.reader, &scan, &mut cols)?,
+            Endian::Little => scan_header_columns::<ENDIAN_LITTLE>(&self.reader, &scan, &mut cols)?,
+            Endian::Pair => scan_header_columns::<ENDIAN_PAIR>(&self.reader, &scan, &mut cols)?,
+        }
+        HeaderColumns::from_columns(spec.fields.clone(), cols)
     }
 
     fn sample_offset(&self, trace: usize) -> u64 {
@@ -1277,10 +1254,9 @@ struct Planned {
     ns: u32,
     ntraces: usize,
     interval_us: u32,
-    width: u64,
 }
 
-fn plan_traces<R: ReadAt>(loc: &Located<'_, R>, format: SampleFormat) -> Result<Planned> {
+fn plan_traces<R: ReadAt + ?Sized>(loc: &Located<'_, R>, format: SampleFormat) -> Result<Planned> {
     let width = format.width() as u64;
     let interval_us = read_interval(loc.head, loc.endian, loc.major);
     let ns16 = u32::from(endian::u16_at(loc.head, 3220, loc.endian));
@@ -1324,7 +1300,6 @@ fn plan_traces<R: ReadAt>(loc: &Located<'_, R>, format: SampleFormat) -> Result<
         ns,
         ntraces,
         interval_us,
-        width,
     })
 }
 
@@ -1334,7 +1309,7 @@ fn plan_traces<R: ReadAt>(loc: &Located<'_, R>, format: SampleFormat) -> Result<
 /// the binary-header stride, with both byte lengths (X-18). Otherwise the
 /// per-trace counts do not explain the size, and the caller reports
 /// `SampleCountMismatch` (S-25).
-fn short_trace<R: ReadAt>(
+fn short_trace<R: ReadAt + ?Sized>(
     loc: &Located<'_, R>,
     binary_ns: u32,
     width: u64,
@@ -1487,7 +1462,7 @@ fn read_interval(head: &[u8], endian: Endian, major: u8) -> u32 {
 /// offset (bytes 3521-3528) moves the first trace but never adds blocks, so a
 /// wrong offset cannot make open decode the file as text. A count of -1 is
 /// ended by the `EndText` stanza, searched one block at a time.
-fn locate_text<R: ReadAt>(
+fn locate_text<R: ReadAt + ?Sized>(
     reader: &R,
     head: &[u8],
     file_len: u64,
@@ -1584,7 +1559,7 @@ fn seismic_unix(first: &[u8], file_len: u64) -> Option<String> {
     })
 }
 
-fn choose_stride<R: ReadAt>(
+fn choose_stride<R: ReadAt + ?Sized>(
     loc: &Located<'_, R>,
     binary_ns: u32,
     width: u64,
@@ -1621,7 +1596,7 @@ fn choose_stride<R: ReadAt>(
     })
 }
 
-fn resolve_ns<R: ReadAt>(
+fn resolve_ns<R: ReadAt + ?Sized>(
     loc: &Located<'_, R>,
     additional: u32,
     binary_ns: u32,
@@ -1773,61 +1748,702 @@ fn with_header<R: ReadAt + ?Sized, T>(
     }
 }
 
-fn read_columns<R: ReadAt + ?Sized>(reader: &R, plan: &ScanPlan) -> Result<TraceCols> {
-    let header_blocks = plan.header_blocks;
-    let file_ns = plan.ns;
-    let ntraces = plan.ntraces;
-    let stride = plan.stride;
-    let header_len = plan.header_len();
-    let endian = plan.endian;
-    let [inline_byte, crossline_byte, offset_byte] = plan.keys;
-    let row = |i: usize| -> Result<Row> {
-        let off = plan.data_start + i as u64 * stride;
-        with_header(reader, off, header_len, |header| Row {
-            inline: field_i32(header, endian, inline_byte),
-            crossline: field_i32(header, endian, crossline_byte),
-            offset: field_i32(header, endian, offset_byte),
-            scalco: word_i16(header, endian, 70),
-            cdp_x: word_i32(header, endian, 180),
-            cdp_y: word_i32(header, endian, 184),
-            source_x: word_i32(header, endian, 72),
-            source_y: word_i32(header, endian, 76),
-            group_x: word_i32(header, endian, 80),
-            group_y: word_i32(header, endian, 84),
-            trace_id: word_i16(header, endian, 28),
-            declared_ns: declared_ns(header, endian, header_blocks, file_ns, plan.major),
-        })
+/// Metadata parsed from the file head in O(1), without scanning trace headers.
+pub(crate) struct ParsedLayout {
+    pub(crate) layout: Layout,
+    pub(crate) binary_header: [u8; BIN_BYTES as usize],
+    pub(crate) header_blocks: u32,
+    pub(crate) major: u8,
+    pub(crate) fixed: bool,
+    pub(crate) n_ext: usize,
+}
+
+fn parse_head<R: ReadAt + ?Sized>(
+    reader: &R,
+    len: u64,
+    options: &OpenOptions,
+) -> Result<(Vec<u8>, ParsedLayout)> {
+    if len < TEXT_BYTES + BIN_BYTES {
+        return Err(Error::Truncated {
+            file_size: len,
+            need: TEXT_BYTES + BIN_BYTES,
+            context: "for the 3200-byte textual and 400-byte binary file header; \
+                      the file is cut off or is not SEG-Y"
+                .into(),
+        });
+    }
+    let mut head = vec![0u8; HEAD_BYTES];
+    reader.read_at(0, &mut head)?;
+    let endian = choose_endian(&head, len, options)?;
+    let major = head[3500];
+    let minor = head[3501];
+    let revision = Revision::from_bytes(major, minor);
+
+    let header_code = endian::u16_at(&head, 3224, endian);
+    let format = match options.sample_format {
+        Some(fmt) => fmt,
+        None => SampleFormat::from_code(header_code).ok_or(Error::UnknownFormat(header_code))?,
     };
-    // The mapped pages of each chunk are released once its rows are read, so
-    // the file-backed resident set stays under the size of the rows themselves.
-    let chunk =
-        (ntraces as u64 * std::mem::size_of::<Row>() as u64 / stride.max(1)).max(1) as usize;
-    let mut rows = Vec::with_capacity(ntraces);
-    for first in (0..ntraces).step_by(chunk) {
-        let last = (first + chunk).min(ntraces);
-        let part: Result<Vec<Row>> = (first..last).into_par_iter().map(row).collect();
-        rows.extend(part?);
+    let (n_ext, data_start) = locate_text(reader, &head, len, endian, major)?;
+    if format == SampleFormat::FixedGain && options.gain.is_none() {
+        return Err(Error::Format4NeedsGain);
+    }
+    let located = Located {
+        reader,
+        head: &head,
+        file_len: len,
+        endian,
+        major,
+        data_start,
+    };
+    let planned = plan_traces(&located, format)?;
+    let fixed = endian::u16_at(&head, 3502, endian) == 1;
+    let extended_textual_blocks = n_ext.min(usize::from(u16::MAX)) as u16;
+    let layout = Layout {
+        revision,
+        sample_format: format,
+        source_endian: endian,
+        n_traces: planned.ntraces as u64,
+        n_samples: planned.ns,
+        sample_interval_us: planned.interval_us,
+        extended_textual_blocks,
+        extra_trace_header_blocks: planned
+            .header_blocks
+            .saturating_sub(1)
+            .min(u32::from(u16::MAX)) as u16,
+        data_start,
+        binary_format_code: header_code,
+        measurement_system: endian::u16_at(&head, 3254, endian),
+    };
+    let mut binary_header = [0u8; BIN_BYTES as usize];
+    binary_header.copy_from_slice(&head[TEXT_BYTES as usize..HEAD_BYTES]);
+    Ok((
+        head,
+        ParsedLayout {
+            layout,
+            binary_header,
+            header_blocks: planned.header_blocks,
+            major,
+            fixed,
+            n_ext,
+        },
+    ))
+}
+
+/// Convert structural errors to [`Error::NotSegy`] when the bytes look like Seismic Unix.
+pub(crate) fn wrap_seismic_unix<R: ReadAt + ?Sized, T>(
+    reader: &R,
+    len: u64,
+    result: Result<T>,
+) -> Result<T> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(err) => match err {
+            Error::Truncated { .. }
+            | Error::UnknownFormat(_)
+            | Error::SampleCountMismatch { .. }
+            | Error::NonUniformTraceLength { .. }
+            | Error::EndianMismatch { .. } => {
+                let mut first = [0u8; TRACE_HEADER as usize];
+                let n_first = usize::try_from(len).map_or(first.len(), |l| l.min(first.len()));
+                reader.read_at(0, &mut first[..n_first])?;
+                match seismic_unix(&first[..n_first], len) {
+                    Some(why) => Err(Error::NotSegy(why)),
+                    None => Err(err),
+                }
+            }
+            other => Err(other),
+        },
+    }
+}
+
+/// Parse SEG-Y layout and binary header in O(1), without scanning trace headers.
+pub(crate) fn parse_layout<R: ReadAt + ?Sized>(
+    reader: &R,
+    len: u64,
+    options: &OpenOptions,
+) -> Result<ParsedLayout> {
+    let parsed = parse_head(reader, len, options).map(|(_, p)| p);
+    wrap_seismic_unix(reader, len, parsed)
+}
+
+/// Check per-trace declared sample counts when `!parsed.fixed`, reporting the
+/// first mismatching trace deterministically without building `TraceCols`.
+pub(crate) fn verify_declared_ns<R: ReadAt + ?Sized>(
+    reader: &R,
+    len: u64,
+    parsed: &ParsedLayout,
+) -> Result<()> {
+    if parsed.fixed || parsed.layout.n_traces == 0 {
+        return Ok(());
+    }
+    let n = parsed.layout.n_traces as usize;
+    let data_start = parsed.layout.data_start;
+    let stride = parsed.layout.stride();
+    let header_len = parsed.layout.header_len();
+    let endian = parsed.layout.source_endian;
+    let file_ns = parsed.layout.n_samples;
+    let header_blocks = parsed.header_blocks;
+    let major = parsed.major;
+    let check_ext = major >= 2 && header_blocks > 1 && header_len >= 240 + 140;
+
+    if let Some(all) = reader.as_bytes() {
+        let last_end = data_start + (n as u64 - 1) * stride + header_len as u64;
+        if usize::try_from(last_end).ok().is_none_or(|e| e > all.len()) {
+            return Err(past_end("trace header"));
+        }
+        let macro_traces = ((16 * 1024 * 1024) / stride.max(1)).max(2048).min(n as u64) as usize;
+        for first in (0..n).step_by(macro_traces) {
+            let last = (first + macro_traces).min(n);
+            let bad = (first..last)
+                .into_par_iter()
+                .with_min_len(1024)
+                .find_first(|&t| {
+                    let off = (data_start + t as u64 * stride) as usize;
+                    declared_ns(
+                        &all[off..off + header_len],
+                        endian,
+                        header_blocks,
+                        file_ns,
+                        major,
+                    ) != file_ns
+                });
+            reader.release(data_start + first as u64 * stride..data_start + last as u64 * stride);
+            if let Some(t) = bad {
+                let off = (data_start + t as u64 * stride) as usize;
+                let trace_ns = declared_ns(
+                    &all[off..off + header_len],
+                    endian,
+                    header_blocks,
+                    file_ns,
+                    major,
+                );
+                return wrap_seismic_unix(
+                    reader,
+                    len,
+                    Err(Error::NonUniformTraceLength {
+                        trace: t as u64,
+                        binary_ns: file_ns,
+                        trace_ns,
+                    }),
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if stride <= 16 * 1024 {
+        let stride_usize = stride as usize;
+        let per_chunk = ((2 * 1024 * 1024) / stride.max(1)).max(1).min(n as u64) as usize;
+        let mut buf = Vec::new();
+        for first in (0..n).step_by(per_chunk) {
+            let count = (n - first).min(per_chunk);
+            // Read only through the end of the last trace's header in this chunk.
+            let bytes = (count - 1) * stride_usize + header_len;
+            buf.resize(bytes, 0);
+            reader.read_at(data_start + first as u64 * stride, &mut buf)?;
+            let bad = (0..count)
+                .into_par_iter()
+                .with_min_len(512)
+                .find_first(|&i| {
+                    let off = i * stride_usize;
+                    declared_ns(
+                        &buf[off..off + header_len],
+                        endian,
+                        header_blocks,
+                        file_ns,
+                        major,
+                    ) != file_ns
+                });
+            if let Some(i) = bad {
+                let off = i * stride_usize;
+                let trace_ns = declared_ns(
+                    &buf[off..off + header_len],
+                    endian,
+                    header_blocks,
+                    file_ns,
+                    major,
+                );
+                return wrap_seismic_unix(
+                    reader,
+                    len,
+                    Err(Error::NonUniformTraceLength {
+                        trace: (first + i) as u64,
+                        binary_ns: file_ns,
+                        trace_ns,
+                    }),
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let err = (0..n)
+        .into_par_iter()
+        .map(|t| -> Result<()> {
+            let off = data_start + t as u64 * stride;
+            let mut w2 = [0u8; 2];
+            reader.read_at(off + 114, &mut w2)?;
+            let n16 = endian::u16_at(&w2, 0, endian);
+            let trace_ns = if check_ext && (n16 == 0 || n16 == 32767) {
+                let mut w4 = [0u8; 4];
+                reader.read_at(off + 240 + 136, &mut w4)?;
+                let ext = endian::u32_at(&w4, 0, endian);
+                if ext > 0 {
+                    ext
+                } else if n16 == 0 {
+                    file_ns
+                } else {
+                    u32::from(n16)
+                }
+            } else if n16 == 0 {
+                file_ns
+            } else {
+                u32::from(n16)
+            };
+            if trace_ns != file_ns {
+                return Err(Error::NonUniformTraceLength {
+                    trace: t as u64,
+                    binary_ns: file_ns,
+                    trace_ns,
+                });
+            }
+            Ok(())
+        })
+        .find_first(Result::is_err)
+        .unwrap_or(Ok(()));
+    wrap_seismic_unix(reader, len, err)
+}
+
+const ENDIAN_BIG: u8 = 0;
+const ENDIAN_LITTLE: u8 = 1;
+const ENDIAN_PAIR: u8 = 2;
+
+#[inline(always)]
+fn read_u16_e<const E: u8>(buf: &[u8], off: usize) -> u16 {
+    let b = [buf[off], buf[off + 1]];
+    match E {
+        ENDIAN_BIG => u16::from_be_bytes(b),
+        ENDIAN_LITTLE => u16::from_le_bytes(b),
+        _ => u16::from_be_bytes([b[1], b[0]]),
+    }
+}
+
+#[inline(always)]
+fn read_i16_e<const E: u8>(buf: &[u8], off: usize) -> i16 {
+    read_u16_e::<E>(buf, off) as i16
+}
+
+#[inline(always)]
+fn read_u32_e<const E: u8>(buf: &[u8], off: usize) -> u32 {
+    let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+    match E {
+        ENDIAN_BIG => u32::from_be_bytes(b),
+        ENDIAN_LITTLE => u32::from_le_bytes(b),
+        _ => u32::from_be_bytes([b[1], b[0], b[3], b[2]]),
+    }
+}
+
+#[inline(always)]
+fn read_i32_e<const E: u8>(buf: &[u8], off: usize) -> i32 {
+    read_u32_e::<E>(buf, off) as i32
+}
+
+#[inline(always)]
+fn read_u64_e<const E: u8>(buf: &[u8], off: usize) -> u64 {
+    let b = [
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ];
+    match E {
+        ENDIAN_BIG => u64::from_be_bytes(b),
+        ENDIAN_LITTLE => u64::from_le_bytes(b),
+        _ => u64::from_be_bytes([b[1], b[0], b[3], b[2], b[5], b[4], b[7], b[6]]),
+    }
+}
+
+#[inline(always)]
+fn read_i64_e<const E: u8>(buf: &[u8], off: usize) -> i64 {
+    read_u64_e::<E>(buf, off) as i64
+}
+
+#[inline(always)]
+fn read_f64_e<const E: u8>(buf: &[u8], off: usize) -> f64 {
+    f64::from_bits(read_u64_e::<E>(buf, off))
+}
+
+fn zero_column(dtype: HeaderDtype, n: usize) -> ColumnValues {
+    match dtype {
+        HeaderDtype::I8 => ColumnValues::I8(vec![0; n]),
+        HeaderDtype::I16 => ColumnValues::I16(vec![0; n]),
+        HeaderDtype::I32 => ColumnValues::I32(vec![0; n]),
+        HeaderDtype::I64 => ColumnValues::I64(vec![0; n]),
+        HeaderDtype::U16 => ColumnValues::U16(vec![0; n]),
+        HeaderDtype::U32 => ColumnValues::U32(vec![0; n]),
+        HeaderDtype::F64 => ColumnValues::F64(vec![0.0; n]),
+    }
+}
+
+enum ColumnChunkMut<'a> {
+    I8(&'a mut [i8]),
+    I16(&'a mut [i16]),
+    I32(&'a mut [i32]),
+    I64(&'a mut [i64]),
+    U16(&'a mut [u16]),
+    U32(&'a mut [u32]),
+    F64(&'a mut [f64]),
+}
+
+struct HeaderScan<'a> {
+    data_start: u64,
+    stride: u64,
+    n: usize,
+    min_off: usize,
+    read_span: usize,
+    rel_offs: &'a [usize],
+}
+
+#[inline(always)]
+fn extract_header_fields<const E: u8>(
+    hdr: &[u8],
+    rel_offs: &[usize],
+    dst_cols: &mut [ColumnChunkMut<'_>],
+    local: usize,
+) {
+    for (col, &off) in dst_cols.iter_mut().zip(rel_offs) {
+        match col {
+            ColumnChunkMut::I8(v) => v[local] = hdr[off] as i8,
+            ColumnChunkMut::I16(v) => v[local] = read_i16_e::<E>(hdr, off),
+            ColumnChunkMut::I32(v) => v[local] = read_i32_e::<E>(hdr, off),
+            ColumnChunkMut::I64(v) => v[local] = read_i64_e::<E>(hdr, off),
+            ColumnChunkMut::U16(v) => v[local] = read_u16_e::<E>(hdr, off),
+            ColumnChunkMut::U32(v) => v[local] = read_u32_e::<E>(hdr, off),
+            ColumnChunkMut::F64(v) => v[local] = read_f64_e::<E>(hdr, off),
+        }
+    }
+}
+
+struct HeaderBlock<'a> {
+    base: usize,
+    count: usize,
+    cols: Vec<ColumnChunkMut<'a>>,
+}
+
+fn scan_header_columns<const E: u8>(
+    reader: &impl ReadAt,
+    scan: &HeaderScan<'_>,
+    cols: &mut [ColumnValues],
+) -> Result<()> {
+    const BLOCK: usize = 2048;
+    let all = reader.as_bytes();
+    if let Some(all) = all {
+        let last_end = scan.data_start
+            + (scan.n as u64 - 1) * scan.stride
+            + (scan.min_off + scan.read_span) as u64;
+        if usize::try_from(last_end).ok().is_none_or(|e| e > all.len()) {
+            return Err(past_end("header field"));
+        }
+    }
+    let n_fields = cols.len();
+    let macro_traces = ((16 * 1024 * 1024) / scan.stride.max(1))
+        .max(BLOCK as u64)
+        .min(scan.n as u64) as usize;
+    for macro_start in (0..scan.n).step_by(macro_traces) {
+        let macro_end = (macro_start + macro_traces).min(scan.n);
+        let macro_len = macro_end - macro_start;
+        let num_blocks = macro_len.div_ceil(BLOCK);
+        let mut blocks: Vec<HeaderBlock<'_>> = (0..num_blocks)
+            .map(|b| {
+                let base = macro_start + b * BLOCK;
+                let count = (macro_end - base).min(BLOCK);
+                HeaderBlock {
+                    base,
+                    count,
+                    cols: Vec::with_capacity(n_fields),
+                }
+            })
+            .collect();
+        macro_rules! split_col {
+            ($col:expr, $($var:ident),*) => {
+                match $col {
+                    $(ColumnValues::$var(v) => {
+                        for (b, slice) in v[macro_start..macro_end].chunks_mut(BLOCK).enumerate() {
+                            blocks[b].cols.push(ColumnChunkMut::$var(slice));
+                        }
+                    })*
+                }
+            };
+        }
+        for col in cols.iter_mut() {
+            split_col!(col, I8, I16, I32, I64, U16, U32, F64);
+        }
+        match all {
+            Some(all) => {
+                let run_block = |mut blk: HeaderBlock<'_>| {
+                    for local in 0..blk.count {
+                        let off = (scan.data_start
+                            + (blk.base + local) as u64 * scan.stride
+                            + scan.min_off as u64) as usize;
+                        let hdr = &all[off..off + scan.read_span];
+                        extract_header_fields::<E>(hdr, scan.rel_offs, &mut blk.cols, local);
+                    }
+                };
+                if blocks.len() == 1 {
+                    run_block(blocks.pop().unwrap());
+                } else {
+                    blocks.into_par_iter().for_each(run_block);
+                }
+            }
+            None => {
+                let run_block = |buf: &mut Vec<u8>, mut blk: HeaderBlock<'_>| -> Result<()> {
+                    for local in 0..blk.count {
+                        let off = scan.data_start
+                            + (blk.base + local) as u64 * scan.stride
+                            + scan.min_off as u64;
+                        reader.read_at(off, buf)?;
+                        extract_header_fields::<E>(buf, scan.rel_offs, &mut blk.cols, local);
+                    }
+                    Ok(())
+                };
+                if blocks.len() == 1 {
+                    let mut buf = vec![0u8; scan.read_span];
+                    run_block(&mut buf, blocks.pop().unwrap())?;
+                } else {
+                    blocks
+                        .into_par_iter()
+                        .try_for_each_init(|| vec![0u8; scan.read_span], run_block)?;
+                }
+            }
+        }
         reader.release(
-            plan.data_start + first as u64 * stride..plan.data_start + last as u64 * stride,
+            scan.data_start + macro_start as u64 * scan.stride
+                ..scan.data_start + macro_end as u64 * scan.stride,
         );
     }
-    let mut cols = TraceCols::with_capacity(ntraces);
-    for row in rows {
-        cols.push(row);
+    Ok(())
+}
+
+struct ColsBlock<'a> {
+    inline: &'a mut [i32],
+    crossline: &'a mut [i32],
+    offset: &'a mut [i32],
+    scalco: &'a mut [i16],
+    cdp_x: &'a mut [i32],
+    cdp_y: &'a mut [i32],
+    source_x: &'a mut [i32],
+    source_y: &'a mut [i32],
+    group_x: &'a mut [i32],
+    group_y: &'a mut [i32],
+    trace_id: &'a mut [i16],
+    declared_ns: &'a mut [u32],
+}
+
+struct ColsMeta {
+    data_start: u64,
+    stride: u64,
+    header_len: usize,
+    file_ns: u32,
+    inline_off: usize,
+    crossline_off: usize,
+    offset_off: usize,
+    inline_ok: bool,
+    crossline_ok: bool,
+    offset_ok: bool,
+    std_ok: bool,
+    check_ext_ns: bool,
+}
+
+#[inline(always)]
+fn extract_trace_cols<const E: u8>(
+    header: &[u8],
+    meta: &ColsMeta,
+    blk: &mut ColsBlock<'_>,
+    local: usize,
+) {
+    blk.inline[local] = if meta.inline_ok {
+        read_i32_e::<E>(header, meta.inline_off)
+    } else {
+        0
+    };
+    blk.crossline[local] = if meta.crossline_ok {
+        read_i32_e::<E>(header, meta.crossline_off)
+    } else {
+        0
+    };
+    blk.offset[local] = if meta.offset_ok {
+        read_i32_e::<E>(header, meta.offset_off)
+    } else {
+        0
+    };
+    if meta.std_ok {
+        blk.trace_id[local] = read_i16_e::<E>(header, 28);
+        blk.scalco[local] = read_i16_e::<E>(header, 70);
+        blk.source_x[local] = read_i32_e::<E>(header, 72);
+        blk.source_y[local] = read_i32_e::<E>(header, 76);
+        blk.group_x[local] = read_i32_e::<E>(header, 80);
+        blk.group_y[local] = read_i32_e::<E>(header, 84);
+        blk.cdp_x[local] = read_i32_e::<E>(header, 180);
+        blk.cdp_y[local] = read_i32_e::<E>(header, 184);
+        let n16 = read_u16_e::<E>(header, 114);
+        blk.declared_ns[local] = if meta.check_ext_ns && (n16 == 0 || n16 == 32767) {
+            let ext_ns = read_u32_e::<E>(header, 240 + 136);
+            if ext_ns > 0 {
+                ext_ns
+            } else if n16 == 0 {
+                meta.file_ns
+            } else {
+                u32::from(n16)
+            }
+        } else if n16 == 0 {
+            meta.file_ns
+        } else {
+            u32::from(n16)
+        };
+    } else {
+        blk.declared_ns[local] = meta.file_ns;
+    }
+}
+
+fn read_columns_endian<const E: u8, R: ReadAt + ?Sized>(
+    reader: &R,
+    plan: &ScanPlan,
+) -> Result<TraceCols> {
+    const BLOCK: usize = 2048;
+    let ntraces = plan.ntraces;
+    let mut cols = TraceCols::zeroed(ntraces);
+    if ntraces == 0 {
+        return Ok(cols);
+    }
+    let header_len = plan.header_len();
+    let [inline_byte, crossline_byte, offset_byte] = plan.keys;
+    let inline_off = usize::from(inline_byte.saturating_sub(1));
+    let crossline_off = usize::from(crossline_byte.saturating_sub(1));
+    let offset_off = usize::from(offset_byte.saturating_sub(1));
+    let meta = ColsMeta {
+        data_start: plan.data_start,
+        stride: plan.stride,
+        header_len,
+        file_ns: plan.ns,
+        inline_off,
+        crossline_off,
+        offset_off,
+        inline_ok: inline_off + 4 <= header_len,
+        crossline_ok: crossline_off + 4 <= header_len,
+        offset_ok: offset_off + 4 <= header_len,
+        std_ok: header_len >= 240,
+        check_ext_ns: plan.major >= 2 && plan.header_blocks > 1 && header_len >= 240 + 140,
+    };
+    let all = reader.as_bytes();
+    if let Some(all) = all {
+        let last_end = meta.data_start + (ntraces as u64 - 1) * meta.stride + header_len as u64;
+        if usize::try_from(last_end).ok().is_none_or(|e| e > all.len()) {
+            return Err(past_end("trace header"));
+        }
+    }
+    // Release mapped pages per macro-chunk so file-backed RSS stays bounded.
+    let macro_chunk = ((8 * 1024 * 1024) / meta.stride.max(1))
+        .max(1)
+        .min(ntraces as u64) as usize;
+    for first in (0..ntraces).step_by(macro_chunk) {
+        let last = (first + macro_chunk).min(ntraces);
+        let it_il = cols.inline[first..last].chunks_mut(BLOCK);
+        let mut it_xl = cols.crossline[first..last].chunks_mut(BLOCK);
+        let mut it_off = cols.offset[first..last].chunks_mut(BLOCK);
+        let mut it_sc = cols.scalco[first..last].chunks_mut(BLOCK);
+        let mut it_cx = cols.cdp_x[first..last].chunks_mut(BLOCK);
+        let mut it_cy = cols.cdp_y[first..last].chunks_mut(BLOCK);
+        let mut it_sx = cols.source_x[first..last].chunks_mut(BLOCK);
+        let mut it_sy = cols.source_y[first..last].chunks_mut(BLOCK);
+        let mut it_gx = cols.group_x[first..last].chunks_mut(BLOCK);
+        let mut it_gy = cols.group_y[first..last].chunks_mut(BLOCK);
+        let mut it_tid = cols.trace_id[first..last].chunks_mut(BLOCK);
+        let mut it_ns = cols.declared_ns[first..last].chunks_mut(BLOCK);
+        let mut blocks = Vec::with_capacity((last - first).div_ceil(BLOCK));
+        let mut base = first;
+        for inline in it_il {
+            let count = inline.len();
+            blocks.push((
+                base,
+                ColsBlock {
+                    inline,
+                    crossline: it_xl.next().unwrap(),
+                    offset: it_off.next().unwrap(),
+                    scalco: it_sc.next().unwrap(),
+                    cdp_x: it_cx.next().unwrap(),
+                    cdp_y: it_cy.next().unwrap(),
+                    source_x: it_sx.next().unwrap(),
+                    source_y: it_sy.next().unwrap(),
+                    group_x: it_gx.next().unwrap(),
+                    group_y: it_gy.next().unwrap(),
+                    trace_id: it_tid.next().unwrap(),
+                    declared_ns: it_ns.next().unwrap(),
+                },
+            ));
+            base += count;
+        }
+        match all {
+            Some(all) => {
+                let run_block = |(base, mut blk): (usize, ColsBlock<'_>)| {
+                    let count = blk.inline.len();
+                    for local in 0..count {
+                        let off = (meta.data_start + (base + local) as u64 * meta.stride) as usize;
+                        let hdr = &all[off..off + meta.header_len];
+                        extract_trace_cols::<E>(hdr, &meta, &mut blk, local);
+                    }
+                };
+                if blocks.len() == 1 {
+                    run_block(blocks.pop().unwrap());
+                } else {
+                    blocks.into_par_iter().for_each(run_block);
+                }
+            }
+            None => {
+                let run_block =
+                    |buf: &mut Vec<u8>, (base, mut blk): (usize, ColsBlock<'_>)| -> Result<()> {
+                        let count = blk.inline.len();
+                        for local in 0..count {
+                            let off = meta.data_start + (base + local) as u64 * meta.stride;
+                            if meta.header_len > 0 {
+                                reader.read_at(off, buf)?;
+                            }
+                            extract_trace_cols::<E>(buf, &meta, &mut blk, local);
+                        }
+                        Ok(())
+                    };
+                if blocks.len() == 1 {
+                    let mut buf = vec![0u8; meta.header_len];
+                    run_block(&mut buf, blocks.pop().unwrap())?;
+                } else {
+                    blocks
+                        .into_par_iter()
+                        .try_for_each_init(|| vec![0u8; meta.header_len], run_block)?;
+                }
+            }
+        }
+        reader.release(
+            meta.data_start + first as u64 * meta.stride
+                ..meta.data_start + last as u64 * meta.stride,
+        );
     }
     Ok(cols)
 }
 
-fn field_i32(header: &[u8], endian: Endian, byte_1based: u16) -> i32 {
-    word_i32(header, endian, usize::from(byte_1based.saturating_sub(1)))
+fn read_columns<R: ReadAt + ?Sized>(reader: &R, plan: &ScanPlan) -> Result<TraceCols> {
+    match plan.endian {
+        Endian::Big => read_columns_endian::<ENDIAN_BIG, R>(reader, plan),
+        Endian::Little => read_columns_endian::<ENDIAN_LITTLE, R>(reader, plan),
+        Endian::Pair => read_columns_endian::<ENDIAN_PAIR, R>(reader, plan),
+    }
 }
 
-fn word_i16(header: &[u8], endian: Endian, off: usize) -> i16 {
-    if off + 2 <= header.len() {
-        endian::i16_at(header, off, endian)
-    } else {
-        0
-    }
+fn field_i32(header: &[u8], endian: Endian, byte_1based: u16) -> i32 {
+    word_i32(header, endian, usize::from(byte_1based.saturating_sub(1)))
 }
 
 fn word_i32(header: &[u8], endian: Endian, off: usize) -> i32 {
@@ -1838,7 +2454,13 @@ fn word_i32(header: &[u8], endian: Endian, off: usize) -> i32 {
     }
 }
 
-fn declared_ns(header: &[u8], endian: Endian, header_blocks: u32, file_ns: u32, major: u8) -> u32 {
+pub(crate) fn declared_ns(
+    header: &[u8],
+    endian: Endian,
+    header_blocks: u32,
+    file_ns: u32,
+    major: u8,
+) -> u32 {
     if header.len() < 116 {
         return file_ns;
     }

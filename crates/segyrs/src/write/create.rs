@@ -16,8 +16,8 @@ use crate::text::TextEncoding;
 
 use super::binary::{self, *};
 use super::encode::{
-    encode_header_value, encode_samples, field_label, reorder_samples, HeaderValues, SampleData,
-    Scalars,
+    encode_header_value, encode_samples, field_label, reorder_samples, reorder_samples_between,
+    transcode_ibm_ieee, HeaderValues, SampleData, Scalars,
 };
 use super::publish::publish;
 
@@ -226,6 +226,33 @@ pub(super) fn check_overlay(o: &Overlay<'_>, header_len: usize, n_traces: u64) -
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct CopyScratch {
+    raw: Vec<u8>,
+    decoded: Option<sample::Samples>,
+}
+
+fn slice_at(all: &[u8], off: u64, len: usize) -> Result<&[u8]> {
+    let lo = usize::try_from(off).map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "offset does not fit",
+        ))
+    })?;
+    let hi = lo.checked_add(len).ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "read range overflows",
+        ))
+    })?;
+    all.get(lo..hi).ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "read past end of file",
+        ))
+    })
 }
 
 impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
@@ -461,15 +488,18 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
             });
             let mut first = 0u64;
             let mut result = Ok(());
+            let min_len = (65_536 / stride.max(1)).max(1);
             while first < n {
                 let count = per_chunk.min(n - first);
                 let mut buf = empty_rx.try_recv().unwrap_or_default();
                 buf.resize(count as usize * stride, 0);
                 let filled = buf
                     .par_chunks_mut(stride)
-                    .with_min_len(1)
+                    .with_min_len(min_len)
                     .enumerate()
-                    .map(|(i, out)| self.fill(first + i as u64, out))
+                    .map_init(CopyScratch::default, |scratch, (i, out)| {
+                        self.fill(first + i as u64, out, scratch)
+                    })
                     .find_first(Result::is_err)
                     .unwrap_or(Ok(()));
                 if let Err(err) = filled {
@@ -488,7 +518,7 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
     }
 
     /// Header and samples of output trace `t`, into exactly one stride.
-    fn fill(&self, t: u64, out: &mut [u8]) -> Result<()> {
+    fn fill(&self, t: u64, out: &mut [u8], scratch: &mut CopyScratch) -> Result<()> {
         let (header, samples) = out.split_at_mut(self.header_len);
         let ns = self.spec.n_samples;
         match self.src {
@@ -520,7 +550,7 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
                     );
                 }
                 if self.spec.samples.is_none() {
-                    self.copy_samples(s, st, samples, t)?;
+                    self.copy_samples(s, st, samples, t, scratch)?;
                 }
             }
             None => {
@@ -563,52 +593,144 @@ impl<'s, 'a, R: ReadAt> Plan<'s, 'a, R> {
         Ok(())
     }
 
-    fn copy_samples(&self, s: &Source<'_, R>, st: u64, out: &mut [u8], t: u64) -> Result<()> {
+    fn copy_samples(
+        &self,
+        s: &Source<'_, R>,
+        st: u64,
+        out: &mut [u8],
+        t: u64,
+        scratch: &mut CopyScratch,
+    ) -> Result<()> {
         let ns = self.spec.n_samples as usize;
         if ns == 0 {
             return Ok(());
         }
         let sl = s.file.layout();
         let width = sl.sample_format.width();
+        let len = ns * width;
         let base = sl.trace_offset(st) + self.header_len as u64;
-        let window = s.first_sample as usize..s.first_sample as usize + ns;
-        let full = window.start == 0 && window.end == sl.n_samples as usize;
-        let pair_odd =
-            width % 2 == 1 && (sl.source_endian == Endian::Pair || self.endian == Endian::Pair);
-        if sl.sample_format == self.format && (full || !pair_odd) {
+        let rel_lo = s.first_sample as usize * width;
+        let rel_hi = rel_lo + len;
+        let full = s.first_sample == 0 && ns == sl.n_samples as usize;
+        let src_pair_odd = width % 2 == 1 && sl.source_endian == Endian::Pair;
+        let reader = s.file.reader();
+        if sl.sample_format == self.format && (full || !src_pair_odd) {
             // Same format: raw bytes, reordered word by word if the byte order changes.
-            s.file
-                .reader()
-                .read_at(base + (window.start * width) as u64, out)?;
+            let off = base + rel_lo as u64;
+            match reader.as_bytes() {
+                Some(all) => out.copy_from_slice(slice_at(all, off, len)?),
+                None => reader.read_at(off, out)?,
+            }
             if sl.source_endian != self.endian {
-                reorder_samples(out, width, sl.source_endian);
-                reorder_samples(out, width, self.endian);
+                reorder_samples_between(out, width, sl.source_endian, self.endian);
             }
             return Ok(());
         }
-        let mut raw = vec![0u8; sl.n_samples as usize * width];
-        s.file.reader().read_at(base, &mut raw)?;
-        if sl.sample_format == self.format {
-            // Pairwise with an odd width: the swap runs over the whole trace.
-            reorder_samples(&mut raw, width, sl.source_endian);
-            let piece = &mut raw[window.start * width..window.end * width];
-            reorder_samples(piece, width, self.endian);
-            out.copy_from_slice(piece);
-            return Ok(());
+        if src_pair_odd {
+            // Source is pairwise with an odd sample width: align to even byte boundaries
+            // so pair_swap restores the exact bytes of the requested window.
+            let trace_bytes = sl.n_samples as usize * width;
+            let even_lo = rel_lo & !1;
+            let even_hi = rel_hi.saturating_add(rel_hi & 1).min(trace_bytes);
+            let wide_len = even_hi - even_lo;
+            let skip = rel_lo - even_lo;
+            let off = base + even_lo as u64;
+            scratch.raw.resize(wide_len, 0);
+            match reader.as_bytes() {
+                Some(all) => scratch.raw.copy_from_slice(slice_at(all, off, wide_len)?),
+                None => reader.read_at(off, &mut scratch.raw)?,
+            }
+            endian::pair_swap(&mut scratch.raw);
+            let piece = &scratch.raw[skip..skip + len];
+            if sl.sample_format == self.format {
+                out.copy_from_slice(piece);
+                reorder_samples(out, width, self.endian);
+                return Ok(());
+            }
+            let decoded = scratch
+                .decoded
+                .get_or_insert_with(|| sample::empty_samples(sl.sample_format, ns));
+            sample::decode_trace(
+                piece,
+                sl.sample_format,
+                Endian::Big,
+                s.file.gain(),
+                0,
+                ns,
+                decoded,
+            );
+            return encode_samples(
+                SampleData::from(&*decoded),
+                self.format,
+                self.endian,
+                self.gain,
+                out,
+            )
+            .map_err(|bad| bad.into_error(t, self.format));
         }
-        let mut decoded = sample::empty_samples(sl.sample_format, sl.n_samples as usize);
-        sample::decode_trace(
-            &raw,
-            sl.sample_format,
-            sl.source_endian,
-            s.file.gain(),
-            0,
-            sl.n_samples as usize,
-            &mut decoded,
+        let fused_ibm_ieee = matches!(
+            (sl.sample_format, self.format),
+            (SampleFormat::IbmFloat32, SampleFormat::IeeeFloat32)
+                | (SampleFormat::IeeeFloat32, SampleFormat::IbmFloat32)
         );
-        let data = SampleData::from(&decoded).slice(window.start, window.end);
-        encode_samples(data, self.format, self.endian, self.gain, out)
-            .map_err(|bad| bad.into_error(t, self.format))
+        let off = base + rel_lo as u64;
+        if fused_ibm_ieee {
+            let src_bytes: &[u8] = match reader.as_bytes() {
+                Some(all) => slice_at(all, off, len)?,
+                None => {
+                    scratch.raw.resize(len, 0);
+                    reader.read_at(off, &mut scratch.raw)?;
+                    &scratch.raw
+                }
+            };
+            return transcode_ibm_ieee(
+                src_bytes,
+                sl.sample_format,
+                sl.source_endian,
+                out,
+                self.format,
+                self.endian,
+            )
+            .map_err(|bad| bad.into_error(t, self.format));
+        }
+        let decoded = scratch
+            .decoded
+            .get_or_insert_with(|| sample::empty_samples(sl.sample_format, ns));
+        match reader.as_bytes() {
+            Some(all) => {
+                let bytes = slice_at(all, off, len)?;
+                sample::decode_trace(
+                    bytes,
+                    sl.sample_format,
+                    sl.source_endian,
+                    s.file.gain(),
+                    0,
+                    ns,
+                    decoded,
+                );
+            }
+            None => {
+                scratch.raw.resize(len, 0);
+                reader.read_at(off, &mut scratch.raw)?;
+                sample::decode_trace(
+                    &scratch.raw,
+                    sl.sample_format,
+                    sl.source_endian,
+                    s.file.gain(),
+                    0,
+                    ns,
+                    decoded,
+                );
+            }
+        }
+        encode_samples(
+            SampleData::from(&*decoded),
+            self.format,
+            self.endian,
+            self.gain,
+            out,
+        )
+        .map_err(|bad| bad.into_error(t, self.format))
     }
 }
 

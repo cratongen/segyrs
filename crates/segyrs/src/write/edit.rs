@@ -3,13 +3,14 @@
 
 use crate::pio::FileExt;
 use std::fs::{File as FsFile, OpenOptions as FsOpenOptions};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
 use crate::endian;
 use crate::error::{Error, Result};
-use crate::file::{File, Layout, OpenOptions, ReadAt};
+use crate::file::{Layout, OpenOptions, ReadAt};
 use crate::header::HeaderField;
 use crate::sample::{Gain, SampleFormat};
 
@@ -25,9 +26,9 @@ const COALESCE_STRIDE: u64 = 16 * 1024;
 /// Positional reads from an open file, with an optional byte range replaced
 /// by `patch`. The patch lets the reader's own parser judge an edit before
 /// any byte of it reaches the disk.
-pub(super) struct Positional<'f> {
-    pub(super) file: &'f FsFile,
-    pub(super) patch: Option<(u64, &'f [u8])>,
+struct Positional<'f> {
+    file: &'f FsFile,
+    patch: Option<(u64, &'f [u8])>,
 }
 
 impl ReadAt for Positional<'_> {
@@ -45,16 +46,15 @@ impl ReadAt for Positional<'_> {
     }
 }
 
-/// Parse sizes and coding only. The key bytes point past the trace header, so
-/// every key reads as zero and the geometry step cannot refuse the file.
-pub(crate) fn structure<R: ReadAt>(reader: R, len: u64, options: &OpenOptions) -> Result<File<R>> {
+/// Options for layout-only parsing: keys point past the header so geometry cannot
+/// fail, and format 4 gets a default gain because gain changes values, not sizes.
+fn struct_options(options: &OpenOptions) -> OpenOptions {
     let mut options = options.clone();
     options.inline_byte = u16::MAX;
     options.crossline_byte = u16::MAX;
     options.offset_byte = u16::MAX;
-    // The gain convention changes values, not sizes.
     options.gain = options.gain.or(Some(crate::sample::Gain::Rev0));
-    File::from_reader(reader, len, &options)
+    options
 }
 
 /// What the caller expects the file to be. A mismatch is a format change,
@@ -78,6 +78,8 @@ pub struct Editor {
     layout: Layout,
     gain: Option<Gain>,
     file_len: u64,
+    fixed: bool,
+    major: u8,
 }
 
 impl Editor {
@@ -104,17 +106,15 @@ impl Editor {
             .open(path)
             .map_err(Error::path("open for editing", path))?;
         let file_len = file.metadata()?.len();
-        let parsed = structure(
-            Positional {
-                file: &file,
-                patch: None,
-            },
-            file_len,
-            options,
-        )?;
-        let layout = parsed.layout().clone();
+        let pos = Positional {
+            file: &file,
+            patch: None,
+        };
+        let struct_opts = struct_options(options);
+        let parsed = crate::file::parse_layout(&pos, file_len, &struct_opts)?;
+        crate::file::verify_declared_ns(&pos, file_len, &parsed)?;
+        let layout = parsed.layout;
         let gain = options.gain;
-        drop(parsed);
         let changes = expect
             .sample_format
             .is_some_and(|f| f != layout.sample_format)
@@ -132,6 +132,8 @@ impl Editor {
             layout,
             gain,
             file_len,
+            fixed: parsed.fixed,
+            major: parsed.major,
         })
     }
 
@@ -203,6 +205,21 @@ impl Editor {
         let gaps = covered[lo..hi].iter().any(|c| !c);
         let touches_ns = covered[114..116].iter().any(|&c| c);
         let touches_ext_ns = header_len >= 480 && covered[376..380].iter().any(|&c| c);
+        let stride = self.layout.stride();
+        let coalesce = stride <= COALESCE_STRIDE;
+        // When coalescing runs, `write_runs` already reads each run from disk,
+        // so deferring gap preservation to `write_runs` avoids reading every
+        // trace twice.
+        let read_gaps_now = gaps && !coalesce;
+        let covered_ranges: Vec<Range<usize>> = if gaps && coalesce {
+            covered_runs(&covered[lo..hi])
+        } else {
+            Vec::new()
+        };
+        let ns_in_patch =
+            (covered[114] && covered[115]) || (read_gaps_now && lo <= 114 && hi >= 116);
+        let ext_ns_in_patch = header_len >= 480
+            && (covered[376..380].iter().all(|&c| c) || (read_gaps_now && lo <= 376 && hi >= 380));
         let endian = self.layout.source_endian;
         let ns16 = u16::try_from(self.layout.n_samples).unwrap_or(0);
         let mut patches = vec![0u8; n as usize * span];
@@ -212,7 +229,7 @@ impl Editor {
             .map(|(i, patch)| -> Result<()> {
                 let trace = traces.map(|t| t[i]).unwrap_or(i as u64);
                 let trace_off = self.layout.trace_offset(trace);
-                if gaps {
+                if read_gaps_now {
                     self.file.read_exact_at(patch, trace_off + lo as u64)?;
                 }
                 for o in overlays {
@@ -222,13 +239,13 @@ impl Editor {
                 }
                 if touches_ns {
                     let mut word = [0u8; 2];
-                    if lo <= 114 && hi >= 116 {
+                    if ns_in_patch {
                         word.copy_from_slice(&patch[114 - lo..116 - lo]);
                     } else {
                         self.file.read_exact_at(&mut word, trace_off + 114)?;
                         for (idx, dst) in word.iter_mut().enumerate() {
                             let b = 114 + idx;
-                            if (lo..hi).contains(&b) {
+                            if covered[b] {
                                 *dst = patch[b - lo];
                             }
                         }
@@ -240,13 +257,13 @@ impl Editor {
                 }
                 if touches_ext_ns {
                     let mut word = [0u8; 4];
-                    if lo <= 376 && hi >= 380 {
+                    if ext_ns_in_patch {
                         word.copy_from_slice(&patch[376 - lo..380 - lo]);
                     } else {
                         self.file.read_exact_at(&mut word, trace_off + 376)?;
                         for (idx, dst) in word.iter_mut().enumerate() {
                             let b = 376 + idx;
-                            if (lo..hi).contains(&b) {
+                            if covered[b] {
                                 *dst = patch[b - lo];
                             }
                         }
@@ -267,9 +284,13 @@ impl Editor {
         if traces.is_some() {
             order.sort_unstable();
         }
-        let stride = self.layout.stride();
-        if stride <= COALESCE_STRIDE {
-            self.write_runs(&order, &patches, span, lo as u64)
+        if coalesce {
+            let ranges = if gaps {
+                Some(covered_ranges.as_slice())
+            } else {
+                None
+            };
+            self.write_runs(&order, &patches, span, lo as u64, ranges)
         } else {
             for &(trace, i) in &order {
                 let patch = &patches[i * span..(i + 1) * span];
@@ -288,10 +309,12 @@ impl Editor {
         patches: &[u8],
         span: usize,
         lo: u64,
+        covered_ranges: Option<&[Range<usize>]>,
     ) -> Result<()> {
         let stride = self.layout.stride();
         let per_buf = (crate::ops::available_ram().unwrap_or(1 << 30) / 64 / stride).max(1);
         let mut buf = Vec::new();
+        let mut singleton = Vec::new();
         let mut k = 0;
         while k < order.len() {
             let first = order[k].0;
@@ -304,10 +327,18 @@ impl Editor {
             }
             if end - k == 1 {
                 let (trace, i) = order[k];
-                self.file.write_all_at(
-                    &patches[i * span..(i + 1) * span],
-                    self.layout.trace_offset(trace) + lo,
-                )?;
+                let patch = &patches[i * span..(i + 1) * span];
+                let at = self.layout.trace_offset(trace) + lo;
+                if let Some(ranges) = covered_ranges {
+                    singleton.resize(span, 0);
+                    self.file.read_exact_at(&mut singleton, at)?;
+                    for r in ranges {
+                        singleton[r.start..r.end].copy_from_slice(&patch[r.start..r.end]);
+                    }
+                    self.file.write_all_at(&singleton, at)?;
+                } else {
+                    self.file.write_all_at(patch, at)?;
+                }
             } else {
                 // The run ends at the last patched byte, not the last sample.
                 let len = (end - k - 1) as u64 * stride + lo + span as u64;
@@ -316,7 +347,14 @@ impl Editor {
                 self.file.read_exact_at(&mut buf, at)?;
                 for &(trace, i) in &order[k..end] {
                     let o = ((trace - first) * stride + lo) as usize;
-                    buf[o..o + span].copy_from_slice(&patches[i * span..(i + 1) * span]);
+                    let patch = &patches[i * span..(i + 1) * span];
+                    if let Some(ranges) = covered_ranges {
+                        for r in ranges {
+                            buf[o + r.start..o + r.end].copy_from_slice(&patch[r.start..r.end]);
+                        }
+                    } else {
+                        buf[o..o + span].copy_from_slice(patch);
+                    }
                 }
                 self.file.write_all_at(&buf, at)?;
             }
@@ -386,7 +424,9 @@ impl Editor {
         let endian = self.layout.source_endian;
         let width = ns as usize * format.width();
         let mut buf = vec![0u8; count as usize * width];
+        let min_len = (65_536 / width.max(1)).max(1);
         buf.par_chunks_mut(width)
+            .with_min_len(min_len)
             .enumerate()
             .map(|(i, out)| {
                 let s = i * ns as usize;
@@ -402,11 +442,41 @@ impl Editor {
             .find_first(Result::is_err)
             .unwrap_or(Ok(()))?;
         let header_len = self.layout.header_len() as u64;
-        for (i, chunk) in buf.chunks_exact(width).enumerate() {
-            self.file.write_all_at(
-                chunk,
-                self.layout.trace_offset(first + i as u64) + header_len,
-            )?;
+        let stride = self.layout.stride();
+        if count > 1 && stride <= COALESCE_STRIDE {
+            let per_buf =
+                (crate::ops::available_ram().unwrap_or(1 << 30) / 64 / stride).max(1) as usize;
+            let stride_usize = stride as usize;
+            let total = count as usize;
+            let mut run_buf = Vec::new();
+            let mut k = 0usize;
+            while k < total {
+                let end = (k + per_buf).min(total);
+                let at = self.layout.trace_offset(first + k as u64) + header_len;
+                if end - k == 1 {
+                    self.file
+                        .write_all_at(&buf[k * width..(k + 1) * width], at)?;
+                } else {
+                    let run_len = (end - k - 1) * stride_usize + width;
+                    run_buf.resize(run_len, 0);
+                    self.file.read_exact_at(&mut run_buf, at)?;
+                    for j in 0..(end - k) {
+                        let dst_off = j * stride_usize;
+                        let src_off = (k + j) * width;
+                        run_buf[dst_off..dst_off + width]
+                            .copy_from_slice(&buf[src_off..src_off + width]);
+                    }
+                    self.file.write_all_at(&run_buf, at)?;
+                }
+                k = end;
+            }
+        } else {
+            for (i, chunk) in buf.chunks_exact(width).enumerate() {
+                self.file.write_all_at(
+                    chunk,
+                    self.layout.trace_offset(first + i as u64) + header_len,
+                )?;
+            }
         }
         Ok(())
     }
@@ -448,29 +518,31 @@ impl Editor {
     }
 
     fn patch(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
-        let parsed = structure(
-            Positional {
-                file: &self.file,
-                patch: Some((at, bytes)),
-            },
-            self.file_len,
-            &self.options,
-        )
-        .map_err(|_| Error::FormatChange)?;
-        let new = parsed.layout().clone();
-        drop(parsed);
+        let pos = Positional {
+            file: &self.file,
+            patch: Some((at, bytes)),
+        };
+        let struct_opts = struct_options(&self.options);
+        let new = crate::file::parse_layout(&pos, self.file_len, &struct_opts)
+            .map_err(|_| Error::FormatChange)?;
         let old = &self.layout;
-        if new.sample_format != old.sample_format
-            || new.n_samples != old.n_samples
-            || new.n_traces != old.n_traces
-            || new.data_start != old.data_start
-            || new.source_endian != old.source_endian
-            || new.extra_trace_header_blocks != old.extra_trace_header_blocks
+        if new.layout.sample_format != old.sample_format
+            || new.layout.n_samples != old.n_samples
+            || new.layout.n_traces != old.n_traces
+            || new.layout.data_start != old.data_start
+            || new.layout.source_endian != old.source_endian
+            || new.layout.extra_trace_header_blocks != old.extra_trace_header_blocks
         {
             return Err(Error::FormatChange);
         }
+        if !new.fixed && (self.fixed || new.major != self.major) {
+            crate::file::verify_declared_ns(&pos, self.file_len, &new)
+                .map_err(|_| Error::FormatChange)?;
+        }
         self.file.write_all_at(bytes, at)?;
-        self.layout = new;
+        self.layout = new.layout;
+        self.fixed = new.fixed;
+        self.major = new.major;
         Ok(())
     }
 
@@ -479,4 +551,21 @@ impl Editor {
         self.file.sync_data()?;
         Ok(())
     }
+}
+
+fn covered_runs(covered: &[bool]) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < covered.len() {
+        if covered[i] {
+            let start = i;
+            while i < covered.len() && covered[i] {
+                i += 1;
+            }
+            runs.push(start..i);
+        } else {
+            i += 1;
+        }
+    }
+    runs
 }

@@ -1,3 +1,47 @@
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i as u32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Clone, Default)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+type FxHashSet<T> = HashSet<T, FxBuildHasher>;
+
 /// One survey axis inferred from the trace headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -96,51 +140,52 @@ pub fn infer(
         duplicate,
         ..empty()
     };
-    if let Some(key) = duplicate_key(il, xl, off) {
-        return unsorted(
-            Some(key),
-            unique_in_order(il),
-            unique_in_order(xl),
-            unique_in_order(off),
-        );
-    }
     let uil = unique_in_order(il);
     let uxl = unique_in_order(xl);
     let uoff = unique_in_order(off);
     let (nil, nxl, noff, n64) = (uil.len(), uxl.len(), uoff.len(), n as u64);
 
-    if (nil as u64) * (nxl as u64) == n64 {
-        return match match_2d(il, xl, nil, nxl) {
-            Some((axes, inlines, crosslines)) => Geometry {
+    // If the traces form a sorted 2D or 3D Cartesian product with all-unique axis
+    // labels, every (il, xl, off) key is guaranteed distinct, so `duplicate_key`
+    // cannot trigger and we skip hashing every trace.
+    let cells2 = (nil as u64).saturating_mul(nxl as u64);
+    if cells2 == n64 && xl.len() == n {
+        if let Some((axes, inlines, crosslines)) = match_2d(il, xl, nil, nxl) {
+            return Geometry {
                 kind: kind_of(axes[0]),
                 inlines,
                 crosslines,
                 offsets: uoff,
                 axes,
                 ..empty()
-            },
-            None => unsorted(None, uil, uxl, uoff),
-        };
+            };
+        }
     }
 
-    let cells3 = (nil as u64)
-        .saturating_mul(nxl as u64)
-        .saturating_mul(noff as u64);
-    if noff > 1 && cells3 == n64 {
-        return match match_3d(il, xl, off) {
-            Some((axes, [inlines, crosslines, offsets])) => Geometry {
+    let cells3 = cells2.saturating_mul(noff as u64);
+    if noff > 1 && cells3 == n64 && xl.len() == n && off.len() == n {
+        if let Some((axes, [inlines, crosslines, offsets])) =
+            match_3d(il, xl, off, [nil, nxl, noff])
+        {
+            return Geometry {
                 kind: kind_of(axes[0]),
                 inlines,
                 crosslines,
                 offsets,
                 axes,
                 ..empty()
-            },
-            None => unsorted(None, uil, uxl, uoff),
-        };
+            };
+        }
     }
 
-    let cells2 = (nil as u64).saturating_mul(nxl as u64);
+    if let Some(key) = duplicate_key(il, xl, off) {
+        return unsorted(Some(key), uil, uxl, uoff);
+    }
+
+    if cells2 == n64 || (noff > 1 && cells3 == n64) {
+        return unsorted(None, uil, uxl, uoff);
+    }
+
     let sparse = (cells2 > n64 && cells2 <= n64.saturating_mul(2))
         || (noff > 1 && cells3 > n64 && cells3 <= n64.saturating_mul(2));
     if sparse {
@@ -163,14 +208,28 @@ pub fn absurd_box(il: &[i32], xl: &[i32]) -> Option<(i64, i64)> {
     if il.is_empty() || xl.is_empty() {
         return None;
     }
-    let bounds = |v: &[i32]| {
-        (
-            i64::from(*v.iter().min().unwrap()),
-            i64::from(*v.iter().max().unwrap()),
-        )
-    };
+    let mut il_min = il[0];
+    let mut il_max = il[0];
+    let mut xl_min = xl[0];
+    let mut xl_max = xl[0];
+    let common = il.len().min(xl.len());
+    for (&i, &x) in il[..common].iter().zip(&xl[..common]) {
+        il_min = il_min.min(i);
+        il_max = il_max.max(i);
+        xl_min = xl_min.min(x);
+        xl_max = xl_max.max(x);
+    }
+    for &i in &il[common..] {
+        il_min = il_min.min(i);
+        il_max = il_max.max(i);
+    }
+    for &x in &xl[common..] {
+        xl_min = xl_min.min(x);
+        xl_max = xl_max.max(x);
+    }
+    let bil = (i64::from(il_min), i64::from(il_max));
+    let bxl = (i64::from(xl_min), i64::from(xl_max));
     let span = |(lo, hi): (i64, i64)| (hi - lo).saturating_add(1).max(0) as u128;
-    let (bil, bxl) = (bounds(il), bounds(xl));
     let (span_il, span_xl) = (span(bil), span(bxl));
     let cells = span_il.saturating_mul(span_xl);
     if cells > (il.len() as u128).saturating_mul(8) && cells > 1_048_576 {
@@ -181,8 +240,8 @@ pub fn absurd_box(il: &[i32], xl: &[i32]) -> Option<(i64, i64)> {
 }
 
 fn absent_pairs(il: &[i32], xl: &[i32], uil: &[i32], uxl: &[i32]) -> Vec<(i32, i32)> {
-    use std::collections::HashSet;
-    let have: HashSet<(i32, i32)> = il.iter().copied().zip(xl.iter().copied()).collect();
+    let mut have = FxHashSet::with_capacity_and_hasher(il.len(), FxBuildHasher);
+    have.extend(il.iter().copied().zip(xl.iter().copied()));
     let mut missing = Vec::new();
     for &i in uil {
         for &x in uxl {
@@ -217,7 +276,7 @@ fn kind_of(slow: Axis) -> GeometryKind {
 }
 
 fn duplicate_key(il: &[i32], xl: &[i32], off: &[i32]) -> Option<(i32, i32, i32)> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::with_capacity_and_hasher(il.len(), FxBuildHasher);
     il.iter()
         .zip(xl)
         .zip(off)
@@ -226,7 +285,7 @@ fn duplicate_key(il: &[i32], xl: &[i32], off: &[i32]) -> Option<(i32, i32, i32)>
 }
 
 fn unique_in_order(values: &[i32]) -> Vec<i32> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::with_capacity_and_hasher(values.len().min(4096), FxBuildHasher);
     values.iter().copied().filter(|v| seen.insert(*v)).collect()
 }
 
@@ -273,7 +332,12 @@ fn take_every(values: &[i32], step: usize) -> Vec<i32> {
     values.iter().step_by(step).copied().collect()
 }
 
-fn match_3d(il: &[i32], xl: &[i32], off: &[i32]) -> Option<(Vec<Axis>, [Vec<i32>; 3])> {
+fn match_3d(
+    il: &[i32],
+    xl: &[i32],
+    off: &[i32],
+    axis_counts: [usize; 3],
+) -> Option<(Vec<Axis>, [Vec<i32>; 3])> {
     const PERMS: [[Axis; 3]; 6] = [
         [Axis::Inline, Axis::Crossline, Axis::Offset],
         [Axis::Inline, Axis::Offset, Axis::Crossline],
@@ -285,7 +349,7 @@ fn match_3d(il: &[i32], xl: &[i32], off: &[i32]) -> Option<(Vec<Axis>, [Vec<i32>
     let cols = [il, xl, off];
     let n = il.len();
     for perm in PERMS {
-        let counts = perm.map(|axis| unique_in_order(cols[slot(axis)]).len());
+        let counts = perm.map(|axis| axis_counts[slot(axis)]);
         if counts[0] * counts[1] * counts[2] != n {
             continue;
         }
@@ -302,16 +366,20 @@ fn try_3d(cols: [&[i32]; 3], perm: [Axis; 3], counts: [usize; 3]) -> Option<[Vec
         return None;
     }
     let [slow, mid, fast] = perm.map(|a| cols[slot(a)]);
+    let plane = nm * nf;
+    if slow[..plane].iter().any(|&v| v != slow[0]) {
+        return None;
+    }
     let fast_pat = fast[..nf].to_vec();
-    let mid_pat = take_every(&mid[..nm * nf], nf);
-    let slow_pat = take_every(slow, nm * nf);
+    let mid_pat = take_every(&mid[..plane], nf);
+    let slow_pat = take_every(slow, plane);
     if !all_unique(&slow_pat) || !all_unique(&mid_pat) || !all_unique(&fast_pat) {
         return None;
     }
     for (s, &slow_v) in slow_pat.iter().enumerate() {
         for (m, &mid_v) in mid_pat.iter().enumerate() {
             for (f, &fast_v) in fast_pat.iter().enumerate() {
-                let i = s * nm * nf + m * nf + f;
+                let i = s * plane + m * nf + f;
                 if slow[i] != slow_v || mid[i] != mid_v || fast[i] != fast_v {
                     return None;
                 }
@@ -326,7 +394,8 @@ fn try_3d(cols: [&[i32]; 3], perm: [Axis; 3], counts: [usize; 3]) -> Option<[Vec
 }
 
 fn all_unique(values: &[i32]) -> bool {
-    unique_in_order(values).len() == values.len()
+    let mut seen = FxHashSet::with_capacity_and_hasher(values.len(), FxBuildHasher);
+    values.iter().all(|&v| seen.insert(v))
 }
 
 /// `(inline, crossline)` to the file trace numbers that carry that pair.
@@ -346,21 +415,59 @@ impl TraceIndex {
     pub fn build(inline: &[i32], crossline: &[i32]) -> Self {
         use rayon::prelude::*;
         let n = inline.len().min(crossline.len());
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.par_sort_by_key(|&i| (inline[i as usize], crossline[i as usize]));
-        let keys = order
-            .par_iter()
-            .map(|&i| (inline[i as usize], crossline[i as usize]))
-            .collect();
-        Self { keys, order }
+        if u32::try_from(n).is_ok() {
+            if n < 8192 {
+                let mut packed: Vec<(i32, i32, u32)> = (0..n)
+                    .map(|i| (inline[i], crossline[i], i as u32))
+                    .collect();
+                packed.sort_unstable();
+                let mut keys = Vec::with_capacity(n);
+                let mut order = Vec::with_capacity(n);
+                for (il, xl, idx) in packed {
+                    keys.push((il, xl));
+                    order.push(idx);
+                }
+                Self { keys, order }
+            } else {
+                let mut packed: Vec<(i32, i32, u32)> = (0..n)
+                    .into_par_iter()
+                    .map(|i| (inline[i], crossline[i], i as u32))
+                    .collect();
+                // The strictly increasing trace index makes unstable sort 100% stable.
+                packed.par_sort_unstable();
+                let (keys, order): (Vec<(i32, i32)>, Vec<u32>) = packed
+                    .into_par_iter()
+                    .map(|(il, xl, idx)| ((il, xl), idx))
+                    .unzip();
+                Self { keys, order }
+            }
+        } else {
+            let mut packed: Vec<(i32, i32, usize)> = (0..n)
+                .into_par_iter()
+                .map(|i| (inline[i], crossline[i], i))
+                .collect();
+            packed.par_sort_unstable();
+            let (keys, order): (Vec<(i32, i32)>, Vec<u32>) = packed
+                .into_par_iter()
+                .map(|(il, xl, idx)| ((il, xl), idx as u32))
+                .unzip();
+            Self { keys, order }
+        }
     }
 
     /// File trace numbers that carry `(inline, crossline)`, in file order.
     pub fn get(&self, inline: i32, crossline: i32) -> Option<&[u32]> {
         let key = (inline, crossline);
         let lo = self.keys.partition_point(|k| *k < key);
-        let hi = self.keys.partition_point(|k| *k <= key);
-        (lo < hi).then(|| &self.order[lo..hi])
+        if lo >= self.keys.len() || self.keys[lo] != key {
+            return None;
+        }
+        let hi = if lo + 1 >= self.keys.len() || self.keys[lo + 1] != key {
+            lo + 1
+        } else {
+            lo + 1 + self.keys[lo + 1..].partition_point(|k| *k == key)
+        };
+        Some(&self.order[lo..hi])
     }
 }
 
