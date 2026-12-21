@@ -82,7 +82,12 @@ pub fn effective_clip(section: &Section, style: &Style) -> f32 {
     } else {
         1.0
     };
-    base / gain
+    let eff = base / gain;
+    if eff.is_finite() && eff > 0.0 {
+        eff
+    } else {
+        base
+    }
 }
 
 /// Horizontal wiggle displacement in pixels for sample `v`, effective `clip`,
@@ -320,24 +325,67 @@ fn label_pixel(labels: &[f64], v: f64, pixels: usize) -> Option<f64> {
 
 /// Round tick values over `[lo, hi]`, at most about `max` of them. An axis of
 /// whole numbers (line numbers, trace numbers) never gets a fractional step.
-fn tick_values(lo: f64, hi: f64, max: usize, whole: bool) -> (Vec<f64>, f64) {
-    let (lo, hi) = (lo.min(hi), lo.max(hi));
-    if hi == lo || max == 0 {
-        return (vec![lo], 1.0);
+pub fn tick_values(lo: f64, hi: f64, max: usize, whole: bool) -> (Vec<f64>, f64) {
+    if !(lo.is_finite() && hi.is_finite()) {
+        return (Vec::new(), 1.0);
     }
-    let raw = (hi - lo) / max as f64;
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+    if hi == lo || max == 0 {
+        return (vec![norm(lo)], 1.0);
+    }
+    let span = hi - lo;
+    let raw = if span.is_finite() {
+        span / max as f64
+    } else {
+        hi / max as f64 - lo / max as f64
+    };
+    if !raw.is_finite() || raw <= 0.0 {
+        return (vec![norm(lo)], 1.0);
+    }
     let mag = 10f64.powf(raw.log10().floor());
+    if !mag.is_finite() || mag <= 0.0 {
+        return (vec![norm(lo)], 1.0);
+    }
     let step = [1.0, 2.0, 5.0, 10.0]
         .iter()
         .map(|m| m * mag)
-        .find(|s| *s >= raw)
-        .unwrap_or(10.0 * mag);
+        .find(|s| s.is_finite() && *s >= raw)
+        .unwrap_or(raw);
     let step = if whole { step.max(1.0) } else { step };
+    if !step.is_finite() || step <= 0.0 {
+        return (vec![norm(lo)], 1.0);
+    }
     let mut v = (lo / step).ceil() * step;
+    if !v.is_finite() {
+        return (vec![norm(lo)], step);
+    }
+    let limit = max.saturating_mul(4).max(16);
+    let lo_tol = if (lo - step * 1e-9).is_finite() {
+        lo - step * 1e-9
+    } else {
+        lo
+    };
+    let hi_tol = if (hi + step * 1e-9).is_finite() {
+        hi + step * 1e-9
+    } else {
+        hi
+    };
     let mut out = Vec::new();
-    while v <= hi + step * 1e-9 {
-        out.push(if v.abs() < step * 1e-9 { 0.0 } else { v });
-        v += step;
+    let mut steps = 0;
+    while v <= hi_tol && steps < limit {
+        steps += 1;
+        if v >= lo_tol {
+            let tick = if v.abs() < step * 1e-9 { 0.0 } else { v };
+            if out.last().is_none_or(|&prev| tick > prev) {
+                out.push(tick);
+            }
+        }
+        let next = v + step;
+        if !next.is_finite() || next <= v {
+            break;
+        }
+        v = next;
     }
     (out, step)
 }

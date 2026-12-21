@@ -45,8 +45,20 @@ pub fn detect(block: &[u8]) -> TextEncoding {
         Some(0x43) => TextEncoding::Ascii,
         Some(0xc3) => TextEncoding::Ebcdic,
         _ => {
-            let printable = block.iter().filter(|&&b| (0x20..0x7f).contains(&b)).count();
-            if block.is_empty() || printable * 2 > block.len() {
+            if block.is_empty() {
+                return TextEncoding::Ascii;
+            }
+            // Exclude 0x40 from ASCII printable: 0x40 is EBCDIC space (70-90%
+            // of typical EBCDIC headers) and ASCII '@'.
+            let ascii_printable = block
+                .iter()
+                .filter(|&&b| (0x20..0x7f).contains(&b) && b != 0x40)
+                .count();
+            let ebcdic_printable = block
+                .iter()
+                .filter(|&&b| (0x20..0x7f).contains(&ebcdic::CP037[b as usize]))
+                .count();
+            if ascii_printable > ebcdic_printable {
                 TextEncoding::Ascii
             } else {
                 TextEncoding::Ebcdic

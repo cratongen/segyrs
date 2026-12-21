@@ -192,7 +192,7 @@ pub(crate) fn open_file(path: &Path) -> Result<FsFile> {
     FsFile::open(path).map_err(named)
 }
 
-fn is_a_directory() -> io::Error {
+pub(crate) fn is_a_directory() -> io::Error {
     #[cfg(unix)]
     return io::Error::from_raw_os_error(libc::EISDIR);
     #[cfg(not(unix))]
@@ -1083,8 +1083,34 @@ impl<R: ReadAt> File<R> {
         let format = self.format();
         let bpw = format.width();
         let len = width * bpw;
+        let pair_odd = self.endian() == Endian::Pair && bpw % 2 == 1;
+        let trace_bytes = ns * bpw;
+        let rel_lo = start * bpw;
+        let rel_hi = stop * bpw;
+        let even_lo = rel_lo & !1;
+        let even_hi = rel_hi.saturating_add(rel_hi & 1).min(trace_bytes);
+        let wide_len = even_hi - even_lo;
+        let skip = rel_lo - even_lo;
         let decode = |trace: u64, dst: sample::SamplesMut<'_>| -> Result<()> {
-            let off = self.sample_offset(trace as usize) + (start * bpw) as u64;
+            let base = self.sample_offset(trace as usize);
+            if pair_odd {
+                let off = base + even_lo as u64;
+                let mut wide = vec![0u8; wide_len];
+                match self.reader.as_bytes() {
+                    Some(all) => {
+                        let lo = off as usize;
+                        let bytes = all.get(lo..lo + wide_len).ok_or_else(|| {
+                            io_err(ErrorKind::UnexpectedEof, "read past end of file")
+                        })?;
+                        wide.copy_from_slice(bytes);
+                    }
+                    None => self.reader.read_at(off, &mut wide)?,
+                }
+                endian::pair_swap(&mut wide);
+                sample::decode_into(&wide[skip..skip + len], format, Endian::Big, self.gain, dst);
+                return Ok(());
+            }
+            let off = base + rel_lo as u64;
             match self.reader.as_bytes() {
                 Some(all) => {
                     let lo = off as usize;
@@ -1230,9 +1256,10 @@ trace_col_getters!(
 );
 
 fn range_error(start: usize, count: usize) -> Error {
+    let end = start as u128 + count as u128;
     io_err(
         ErrorKind::InvalidInput,
-        format!("trace range {start}..{} is outside the file", start + count),
+        format!("trace range {start}..{end} is outside the file"),
     )
 }
 

@@ -99,7 +99,7 @@ def slice_horizon(
     axis = vol._src.axis()
     pos = (h - float(axis[0])) / float(vol._src.file.sample_interval_us) if len(axis) else h
     index = np.full(pos.shape, np.iinfo(np.int64).min, dtype=np.int64)
-    ok = np.isfinite(pos)
+    ok = np.isfinite(pos) & (np.abs(pos) < float(1 << 62))
     index[ok] = np.rint(pos[ok]).astype(np.int64)
     data, valid = _segyrs.slice_horizon(
         vol._src.file, _flat_traces(vol), index, int(above), int(below)

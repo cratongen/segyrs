@@ -77,9 +77,20 @@ pub fn resolve_plane<R: ReadAt + 'static>(
     fixed: &[(String, usize)],
     ranges: &[(String, usize, usize, usize)],
 ) -> Result<Plane, String> {
+    let check_dim = |name: &str| -> Result<Dim, String> {
+        let d = dim(name)?;
+        if !src.dims().contains(&d) {
+            return Err(crate::Error::NoDim {
+                dim: d,
+                dims: src.dims().to_vec(),
+            }
+            .to_string());
+        }
+        Ok(d)
+    };
     let mut fixed: Vec<(Dim, usize)> = fixed
         .iter()
-        .map(|(d, i)| Ok((dim(d)?, *i)))
+        .map(|(d, i)| Ok((check_dim(d)?, *i)))
         .collect::<Result<_, String>>()?;
     let mut free: Vec<(Dim, Window)> = ranges
         .iter()
@@ -88,7 +99,7 @@ pub fn resolve_plane<R: ReadAt + 'static>(
                 return Err(format!("{d} step must be at least 1"));
             }
             Ok((
-                dim(d)?,
+                check_dim(d)?,
                 Window {
                     range: *a..*b,
                     step: *step,

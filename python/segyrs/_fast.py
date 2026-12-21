@@ -230,11 +230,18 @@ def isel_points(vol: Volume, keys: dict[str, Any]) -> Volume:
             raise ValueError(
                 "trace= takes file trace numbers on the Volume segyrs.open returned, alone"
             )
-        return _make_points(vol, (), _positions(np.atleast_1d(keys["trace"]), vol._src.n, "trace"))
+        return _make_points(
+            vol, (), _positions(np.atleast_1d(keys["trace"]), vol._src.n, "trace", allow_mask=False)
+        )
     _check_keys(vol, keys)
     pos = {
         dim: np.atleast_1d(
-            _positions(np.atleast_1d(key), vol._traces.shape[vol._tdims.index(dim)], dim)
+            _positions(
+                np.atleast_1d(key),
+                vol._traces.shape[vol._tdims.index(dim)],
+                dim,
+                allow_mask=False,
+            )
         )
         for dim, key in keys.items()
     }

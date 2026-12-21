@@ -2,12 +2,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+use crate::endian::{self, Endian};
 use crate::error::Result;
 use crate::file::{File, ReadAt};
 use crate::ops::{
-    check_traces, encode_value, invalid, stream, Budget, OutputSpec, Round, TraceSink,
+    check_traces, encode_value, f32_toward, int_bounds, invalid, stream, Budget, OutputSpec, Round,
+    TraceSink,
 };
-use crate::sample::{self, Samples};
+use crate::sample::{self, SampleFormat, Samples};
 
 /// Moments and extremes of the finite samples. NaN and infinite samples are
 /// counted apart and left out of the rest.
@@ -202,6 +204,28 @@ fn check_bounds(lo: f64, hi: f64) -> Result<()> {
     Ok(())
 }
 
+fn ibm_to_f64(word: u32) -> f64 {
+    let neg = word & 0x8000_0000 != 0;
+    let exp = ((word >> 24) & 0x7f) as i32;
+    let frac = word & 0x00ff_ffff;
+    if frac == 0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let sign = if neg { -1.0 } else { 1.0 };
+    sign * f64::from(frac) * 2.0_f64.powi(4 * (exp - 64) - 24)
+}
+
+fn decode_clip_bound(bytes: &[u8], format: SampleFormat, endian: Endian) -> f64 {
+    if format == SampleFormat::IbmFloat32 {
+        return ibm_to_f64(endian::u32_at(bytes, 0, endian));
+    }
+    let mut one = sample::empty_samples(format, 1);
+    sample::decode_trace(bytes, format, endian, None, 0, 1, &mut one);
+    let mut val = 0.0;
+    one.for_each_f64(|_, x| val = x);
+    val
+}
+
 /// Limit decoded samples to `[lo, hi]` in place. NaN stays NaN. Integer
 /// samples use the integers inside the bounds. Returns how many changed.
 pub fn clip_samples(samples: &mut Samples, lo: f64, hi: f64) -> Result<u64> {
@@ -209,26 +233,28 @@ pub fn clip_samples(samples: &mut Samples, lo: f64, hi: f64) -> Result<u64> {
     let changed = AtomicU64::new(0);
     macro_rules! ints {
         ($v:expr, $t:ty) => {{
-            let l = lo.ceil().clamp(<$t>::MIN as f64, <$t>::MAX as f64) as $t;
-            let h = hi.floor().clamp(<$t>::MIN as f64, <$t>::MAX as f64) as $t;
-            if l > h {
+            let min_i = i128::from(<$t>::MIN);
+            let max_i = i128::from(<$t>::MAX);
+            let lo_c = lo.ceil();
+            let hi_f = hi.floor();
+            let hi_excl = (max_i + 1) as f64;
+            if lo_c > hi_f || lo_c >= hi_excl || hi_f < min_i as f64 {
                 return Err(invalid(format!("no {} lies in {lo}..{hi}", stringify!($t))));
             }
+            let l = if lo_c <= min_i as f64 {
+                <$t>::MIN
+            } else {
+                (lo_c as i128).clamp(min_i, max_i) as $t
+            };
+            let h = if hi_f >= hi_excl {
+                <$t>::MAX
+            } else {
+                (hi_f as i128).clamp(min_i, max_i) as $t
+            };
             $v.par_iter_mut().for_each(|x| {
                 let c = (*x).clamp(l, h);
                 if c != *x {
                     *x = c;
-                    changed.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        }};
-    }
-    macro_rules! floats {
-        ($v:expr, $t:ty) => {{
-            let (l, h) = (lo as $t, hi as $t);
-            $v.par_iter_mut().for_each(|x| {
-                if *x < l || *x > h {
-                    *x = (*x).clamp(l, h);
                     changed.fetch_add(1, Ordering::Relaxed);
                 }
             });
@@ -243,8 +269,27 @@ pub fn clip_samples(samples: &mut Samples, lo: f64, hi: f64) -> Result<u64> {
         Samples::U32(v) => ints!(v, u32),
         Samples::I64(v) => ints!(v, i64),
         Samples::U64(v) => ints!(v, u64),
-        Samples::F32(v) => floats!(v, f32),
-        Samples::F64(v) => floats!(v, f64),
+        Samples::F32(v) => {
+            let l = f32_toward(lo, Round::Up);
+            let h = f32_toward(hi, Round::Down);
+            if l > h {
+                return Err(invalid(format!("no f32 lies in {lo}..{hi}")));
+            }
+            v.par_iter_mut().for_each(|x| {
+                if *x < l || *x > h {
+                    *x = (*x).clamp(l, h);
+                    changed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        Samples::F64(v) => {
+            v.par_iter_mut().for_each(|x| {
+                if *x < lo || *x > hi {
+                    *x = (*x).clamp(lo, hi);
+                    changed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
     }
     Ok(changed.into_inner())
 }
@@ -266,8 +311,20 @@ pub fn clip<R: ReadAt, S: TraceSink + Send>(
     let _ra = file.readahead_for(traces.len());
     check_traces(file, traces)?;
     let (format, endian) = (file.format(), file.endian());
+    if let Some((min_i, max_i)) = int_bounds(format) {
+        let lo_c = lo.ceil();
+        let hi_f = hi.floor();
+        if lo_c > hi_f || lo_c >= (max_i + 1) as f64 || hi_f < min_i as f64 {
+            return Err(invalid(format!("no {} lies in {lo}..{hi}", format.name())));
+        }
+    }
     let lo_bytes = encode_value(lo, format, endian, Round::Up)?;
     let hi_bytes = encode_value(hi, format, endian, Round::Down)?;
+    let enc_lo = decode_clip_bound(&lo_bytes, format, endian);
+    let enc_hi = decode_clip_bound(&hi_bytes, format, endian);
+    if enc_lo > enc_hi {
+        return Err(invalid(format!("no {} lies in {lo}..{hi}", format.name())));
+    }
     let mut spec = OutputSpec::from_file(file)?;
     spec.n_traces = Some(traces.len() as u64);
     let layout = file.layout();

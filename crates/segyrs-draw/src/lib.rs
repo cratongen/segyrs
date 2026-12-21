@@ -23,8 +23,8 @@ pub use clip::{p98, percentile_abs};
 pub use color::{lut_index, lut_rows, Colormap, Polarity, Style, Wiggle};
 pub use plane::{fmt_num, Axis, Coord, Fixed, PlaneSpec, Section};
 pub use render::{
-    effective_clip, map_image, notebook, picture, render, wiggle_displacement, wiggle_note, Image,
-    Picture, MARGINS, NOTEBOOK_PIXELS, WIGGLE_MIN_SPACING,
+    effective_clip, map_image, notebook, picture, render, tick_values, wiggle_displacement,
+    wiggle_note, Image, Picture, MARGINS, NOTEBOOK_PIXELS, WIGGLE_MIN_SPACING,
 };
 pub use source::{Dim, FileOwner, MapReader, Source};
 

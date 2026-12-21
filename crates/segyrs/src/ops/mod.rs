@@ -57,8 +57,8 @@ pub(crate) fn odd_pairwise<R: ReadAt>(file: &File<R>) -> bool {
 /// Read `count` samples of one trace from sample `start`.
 ///
 /// Returns the byte order the bytes are in. A pairwise file with an odd sample
-/// width is read on even file offsets and returned big-endian, because its
-/// byte pairs straddle sample boundaries.
+/// width is read on trace-sample-relative even bounds and returned big-endian,
+/// because its byte pairs straddle sample boundaries.
 pub(crate) fn read_window<R: ReadAt>(
     file: &File<R>,
     trace: u64,
@@ -67,22 +67,32 @@ pub(crate) fn read_window<R: ReadAt>(
     buf: &mut Vec<u8>,
 ) -> Result<Endian> {
     let layout = file.layout();
-    let width = file.format().width() as u64;
-    let lo = layout.trace_offset(trace) + layout.header_len() as u64 + start as u64 * width;
-    let len = count as u64 * width;
+    let bpw = file.format().width();
+    let sample_off = layout.trace_offset(trace) + layout.header_len() as u64;
+    let rel_lo = start * bpw;
+    let len = count * bpw;
     if !odd_pairwise(file) {
-        buf.resize(len as usize, 0);
-        file.reader().read_at(lo, buf)?;
+        buf.resize(len, 0);
+        if len > 0 {
+            file.reader().read_at(sample_off + rel_lo as u64, buf)?;
+        }
         return Ok(file.endian());
     }
-    let a0 = lo & !1;
-    let a1 = (lo + len).div_ceil(2) * 2;
-    let mut wide = vec![0u8; (a1 - a0) as usize];
-    file.reader().read_at(a0, &mut wide)?;
+    if len == 0 {
+        buf.clear();
+        return Ok(Endian::Big);
+    }
+    let trace_bytes = layout.n_samples as usize * bpw;
+    let rel_hi = rel_lo + len;
+    let even_lo = rel_lo & !1;
+    let even_hi = rel_hi.saturating_add(rel_hi & 1).min(trace_bytes);
+    let mut wide = vec![0u8; even_hi - even_lo];
+    file.reader()
+        .read_at(sample_off + even_lo as u64, &mut wide)?;
     endian::pair_swap(&mut wide);
-    let skip = (lo - a0) as usize;
+    let skip = rel_lo - even_lo;
     buf.clear();
-    buf.extend_from_slice(&wide[skip..skip + len as usize]);
+    buf.extend_from_slice(&wide[skip..skip + len]);
     Ok(Endian::Big)
 }
 
@@ -125,8 +135,8 @@ pub(crate) enum Round {
     Nearest,
 }
 
-fn int_bounds(format: SampleFormat) -> (i128, i128) {
-    match format {
+pub(crate) fn int_bounds(format: SampleFormat) -> Option<(i128, i128)> {
+    Some(match format {
         SampleFormat::Int8 => (i8::MIN.into(), i8::MAX.into()),
         SampleFormat::Uint8 => (0, u8::MAX.into()),
         SampleFormat::Int16 => (i16::MIN.into(), i16::MAX.into()),
@@ -137,8 +147,8 @@ fn int_bounds(format: SampleFormat) -> (i128, i128) {
         SampleFormat::Uint32 => (0, u32::MAX.into()),
         SampleFormat::Int64 => (i64::MIN.into(), i64::MAX.into()),
         SampleFormat::Uint64 => (0, u64::MAX.into()),
-        _ => unreachable!("non-integer format"),
-    }
+        _ => return None,
+    })
 }
 
 /// Encode one value in the on-disk sample format and byte order.
@@ -175,15 +185,20 @@ pub(crate) fn encode_value(
             if value.is_nan() {
                 return Err(invalid(format!("{} cannot hold NaN", format.name())));
             }
-            let (lo, hi) = int_bounds(format);
+            let (lo, hi) = int_bounds(format).expect("integer format");
             let r = match round {
                 Round::Down => value.floor(),
                 Round::Up => value.ceil(),
                 Round::Nearest => value.round(),
             };
+            // `(hi + 1) as f64` is an exact power of two for every integer format
+            // (including 2^63 for i64 and 2^64 for u64), so any finite integer
+            // `r` strictly between `lo as f64` and `hi_excl` converts to `i128`
+            // without wraparound or saturation.
+            let hi_excl = (hi + 1) as f64;
             let v = if r <= lo as f64 {
                 lo
-            } else if r >= hi as f64 {
+            } else if r >= hi_excl {
                 hi
             } else {
                 (r as i128).clamp(lo, hi)
@@ -197,7 +212,7 @@ pub(crate) fn encode_value(
 }
 
 /// Nearest f32 in the requested direction.
-fn f32_toward(value: f64, round: Round) -> f32 {
+pub(crate) fn f32_toward(value: f64, round: Round) -> f32 {
     let near = value as f32;
     if value.is_nan() || f64::from(near) == value {
         return near;
@@ -319,5 +334,26 @@ mod tests {
         assert!(f64::from(f32_toward(v, Round::Up)) >= v);
         assert!(f64::from(f32_toward(-v, Round::Down)) <= -v);
         assert!(f64::from(f32_toward(-v, Round::Up)) >= -v);
+    }
+
+    #[test]
+    fn encode_value_i64_u64_saturates_without_wraparound() {
+        for round in [Round::Down, Round::Up, Round::Nearest] {
+            let hi_i64 = encode_value(1e20, SampleFormat::Int64, Endian::Big, round).unwrap();
+            assert_eq!(i64::from_be_bytes(hi_i64.try_into().unwrap()), i64::MAX);
+            let pow63 =
+                encode_value(2.0_f64.powi(63), SampleFormat::Int64, Endian::Big, round).unwrap();
+            assert_eq!(i64::from_be_bytes(pow63.try_into().unwrap()), i64::MAX);
+            let lo_i64 = encode_value(-1e20, SampleFormat::Int64, Endian::Big, round).unwrap();
+            assert_eq!(i64::from_be_bytes(lo_i64.try_into().unwrap()), i64::MIN);
+
+            let hi_u64 = encode_value(1e20, SampleFormat::Uint64, Endian::Big, round).unwrap();
+            assert_eq!(u64::from_be_bytes(hi_u64.try_into().unwrap()), u64::MAX);
+            let pow64 =
+                encode_value(2.0_f64.powi(64), SampleFormat::Uint64, Endian::Big, round).unwrap();
+            assert_eq!(u64::from_be_bytes(pow64.try_into().unwrap()), u64::MAX);
+            let lo_u64 = encode_value(-1e20, SampleFormat::Uint64, Endian::Big, round).unwrap();
+            assert_eq!(u64::from_be_bytes(lo_u64.try_into().unwrap()), 0);
+        }
     }
 }

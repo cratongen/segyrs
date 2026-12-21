@@ -54,6 +54,10 @@ def prepare(obj: Any, interval_us: int | float | None) -> Prepared | None:
 
 def produce(vol: Any, budget: int | float | None) -> dict:
     """Dict for ``vol``. Checks ``budget`` before decoding samples."""
+    if vol._src.vertical == "depth":
+        raise _segyrs.SegyrsValueError(
+            "vertical_domain: depth volumes cannot be exported as time in microseconds"
+        )
     kind, layout = _kind(vol)
     _check_data_meta(vol.shape, vol.dtype)
     samples = _readonly(vol._src.axis()[vol._vsel_index()], np.float64)
@@ -209,7 +213,7 @@ def _headers(spec: dict, shape: tuple[int, ...], layout: str | None, mask: np.nd
         for key, (xn, yn, zn) in _COORD_TRIPLETS:
             arr = _optional_array(spec, key, np.float64, (shape[0], 3))
             if arr is not None:
-                _finite(arr, key)
+                arr = _clean_dead(arr, mask, key)
                 named += [(xn, arr[:, 0]), (yn, arr[:, 1])]
                 headers[zn] = arr[:, 2]
     elif layout == "grid":
@@ -278,8 +282,9 @@ def _interval(samples: np.ndarray, unit: str, given: int | float | None) -> tupl
 
 def _whole_us(interval: int | float) -> int:
     if (
-        isinstance(interval, bool)
-        or not isinstance(interval, (int, float))
+        isinstance(interval, (bool, np.bool_))
+        or not isinstance(interval, (int, float, np.integer, np.floating))
+        or (isinstance(interval, (float, np.floating)) and not np.isfinite(interval))
         or int(interval) != interval
         or int(interval) <= 0
     ):
@@ -536,5 +541,5 @@ def _exact_raw(values: np.ndarray, scalar: int) -> bool:
     return bool(
         np.all(np.isfinite(raw))
         and np.all(np.abs(raw - whole) <= tol)
-        and np.all(np.abs(whole) <= _I32)
+        and np.all((whole >= -_I32 - 1) & (whole <= _I32))
     )

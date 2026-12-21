@@ -737,4 +737,23 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ibm_directed_underflow_and_overflow_bounds() {
+        for exp in [-281, -292, -300, -1074] {
+            let tiny = 2.0_f64.powi(exp);
+            assert_eq!(f64_to_ibm_round(tiny, Round::Up), Some(0x0000_0001));
+            assert_eq!(f64_to_ibm_round(tiny, Round::Down), Some(0x0000_0000));
+            assert_eq!(f64_to_ibm_round(-tiny, Round::Down), Some(0x8000_0001));
+            assert_eq!(f64_to_ibm_round(-tiny, Round::Up), Some(0x8000_0000));
+        }
+        for exp in [253, 500, 1020, 1023] {
+            let huge = 2.0_f64.powi(exp);
+            assert_eq!(f64_to_ibm_round(huge, Round::Nearest), None);
+            assert_eq!(f64_to_ibm_round(huge, Round::Up), None);
+            assert_eq!(f64_to_ibm_round(huge, Round::Down), None);
+            assert_eq!(f64_to_ibm_round(-huge, Round::Up), None);
+            assert_eq!(f64_to_ibm_round(-huge, Round::Down), None);
+        }
+    }
 }

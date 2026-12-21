@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use numpy::{IntoPyArray, PyReadonlyArray1};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict, PyInt};
 
 use segyrs::ops::{self, Budget, Crop, Predicate, ResortOptions, SortKey, SortStrategy};
 use segyrs::write::FileSink;
@@ -66,11 +66,34 @@ fn budget(value: Option<&Bound<'_, PyAny>>) -> PyResult<Budget> {
     let Some(v) = value else {
         return Budget::from_available().map_err(to_py);
     };
+    if v.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "budget must be an int of bytes or a float in (0, 1], not bool",
+        ));
+    }
     if let Ok(bytes) = v.extract::<u64>() {
         if bytes == 0 {
-            return Err(PyValueError::new_err("budget must be positive"));
+            return Err(PyValueError::new_err(
+                "budget must be a positive number of bytes",
+            ));
         }
         return Ok(Budget::bytes(bytes));
+    }
+    if let Ok(signed) = v.extract::<i64>() {
+        if signed <= 0 {
+            return Err(PyValueError::new_err(
+                "budget must be a positive number of bytes",
+            ));
+        }
+        return Ok(Budget::bytes(signed as u64));
+    }
+    if v.is_instance_of::<PyInt>() {
+        let neg = v.lt(0i32).unwrap_or(false);
+        return Err(PyValueError::new_err(if neg {
+            "budget must be a positive number of bytes"
+        } else {
+            "budget byte count exceeds u64::MAX"
+        }));
     }
     let f: f64 = v
         .extract()

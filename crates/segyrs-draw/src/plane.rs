@@ -144,11 +144,21 @@ impl Section {
     }
 
     /// Grid cell under pixel `(px, py)` of the plot area (nearest).
-    pub fn cell_at(&self, px: usize, py: usize) -> (usize, usize) {
-        (
-            (px * self.width / self.pixels.0.max(1)).min(self.width - 1),
-            (py * self.height / self.pixels.1.max(1)).min(self.height - 1),
-        )
+    /// Returns `None` if the grid or plot area is empty, or `(px, py)` is
+    /// outside the plot area.
+    pub fn cell_at(&self, px: usize, py: usize) -> Option<(usize, usize)> {
+        if self.width == 0
+            || self.height == 0
+            || self.pixels.0 == 0
+            || self.pixels.1 == 0
+            || px >= self.pixels.0
+            || py >= self.pixels.1
+        {
+            return None;
+        }
+        let col = ((px as u128 * self.width as u128) / self.pixels.0 as u128) as usize;
+        let row = ((py as u128 * self.height as u128) / self.pixels.1 as u128) as usize;
+        Some((col.min(self.width - 1), row.min(self.height - 1)))
     }
 
     /// `inline 3` style description of the fixed dims.
@@ -332,7 +342,11 @@ impl<R: ReadAt + 'static> Source<R> {
     }
 
     fn live(&self, spec: &PlaneSpec, t: u32) -> bool {
-        spec.live.as_ref().is_none_or(|m| m[t as usize])
+        t != u32::MAX
+            && spec
+                .live
+                .as_ref()
+                .is_none_or(|m| m.get(t as usize).copied().unwrap_or(false))
     }
 
     fn window(range: &Option<Range<usize>>, len: usize, dim: Dim) -> Result<Range<usize>> {
@@ -345,6 +359,9 @@ impl<R: ReadAt + 'static> Source<R> {
 
     /// Header coordinate of trace `t` for `coord`, scalars applied.
     fn header_coord(&self, coord: Coord, t: u32) -> f64 {
+        if t == u32::MAX {
+            return f64::NAN;
+        }
         let (f, t) = (self.file(), t as usize);
         match coord {
             Coord::Inline => f64::from(f.inline()[t]),
@@ -419,7 +436,7 @@ impl<R: ReadAt + 'static> Source<R> {
                 |(buf, tmp), b| -> Result<Vec<f32>> {
                     let mut col = vec![f32::NAN; nby];
                     for &t in &traces[bin_range(traces.len(), nbx, b)] {
-                        if !self.live(spec, t) {
+                        if t == u32::MAX || !self.live(spec, t) {
                             continue;
                         }
                         d.read(reader, t, span.clone(), buf, DecodeOut::F32(tmp))?;
@@ -439,11 +456,14 @@ impl<R: ReadAt + 'static> Source<R> {
                 values[r * nbx + c] = v;
             }
         }
-        let traces_read = traces.iter().filter(|&&t| self.live(spec, t)).count();
+        let traces_read = traces
+            .iter()
+            .filter(|&&t| t != u32::MAX && self.live(spec, t))
+            .count();
         let column_traces = (nbx == traces.len()).then(|| {
             traces
                 .iter()
-                .map(|&t| self.live(spec, t).then_some(t))
+                .map(|&t| (t != u32::MAX && self.live(spec, t)).then_some(t))
                 .collect()
         });
         Ok((values, x, y, column_traces, traces_read))

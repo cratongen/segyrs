@@ -58,24 +58,40 @@ fn windows<R: ReadAt>(
 ) -> Result<Window> {
     let _ra = file.readahead_for(traces.len());
     check_traces(file, traces)?;
-    let width = above + below + 1;
+    let width = above
+        .checked_add(below)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| invalid("horizon window width overflows"))?;
     let ns = i64::from(file.layout().n_samples);
     let w = file.format().width();
     let n = traces.len();
-    let mut raw = vec![0u8; n * width * w];
-    let mut valid = vec![false; n * width];
+    let row_bytes = width
+        .checked_mul(w)
+        .ok_or_else(|| invalid("horizon window size overflows"))?;
+    let raw_len = n
+        .checked_mul(row_bytes)
+        .ok_or_else(|| invalid("horizon window size overflows"))?;
+    let valid_len = n
+        .checked_mul(width)
+        .ok_or_else(|| invalid("horizon window size overflows"))?;
+    let mut raw = vec![0u8; raw_len];
+    let mut valid = vec![false; valid_len];
     let order = if crate::ops::odd_pairwise(file) {
         crate::endian::Endian::Big
     } else {
         file.endian()
     };
-    raw.par_chunks_mut(width * w)
+    raw.par_chunks_mut(row_bytes)
         .zip(valid.par_chunks_mut(width))
         .enumerate()
         .try_for_each_init(Vec::new, |buf, (i, (out, ok))| -> Result<()> {
-            let first = centre(i).saturating_sub(above as i64);
+            let pick = centre(i);
+            if pick < 0 || pick >= ns {
+                return Ok(());
+            }
+            let first = i128::from(pick) - i128::from(above as u64);
             let lo = first.max(0);
-            let hi = first.saturating_add(width as i64).min(ns);
+            let hi = (first + i128::from(width as u64)).min(i128::from(ns));
             if lo >= hi {
                 return Ok(());
             }

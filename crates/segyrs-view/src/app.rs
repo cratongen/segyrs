@@ -67,6 +67,11 @@ impl<R: ReadAt + 'static> SectionApp<R> {
     /// `threaded`: read planes on a worker thread (the window) or inline (tests).
     pub fn new(state: ViewState<R>, ctx: Option<&egui::Context>, max_texture: usize) -> Self {
         let worker = ctx.map(|c| Worker::spawn(state.source.clone(), c.clone()));
+        let clip_text = state
+            .style
+            .clip
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .unwrap_or(1.0);
         Self {
             state,
             worker,
@@ -75,7 +80,7 @@ impl<R: ReadAt + 'static> SectionApp<R> {
             version: 0,
             max_texture,
             linear: false,
-            clip_text: 1.0,
+            clip_text,
             readout: String::new(),
             interrupt: None,
         }
@@ -309,9 +314,12 @@ impl<R: ReadAt + 'static> SectionApp<R> {
 
     /// Wiggle lines with egui's painter when every trace has 3 points of room.
     fn wiggles(&self, ui: &egui::Ui, rect: Rect, s: &Section, clip: f32) {
-        if self.state.style.wiggle == Wiggle::Off || s.column_traces.is_none() {
+        if self.state.style.wiggle == Wiggle::Off || s.width == 0 || s.height == 0 {
             return;
         }
+        let Some(traces) = &s.column_traces else {
+            return;
+        };
         let spacing = rect.width() / s.width as f32;
         if spacing < WIGGLE_MIN_SPACING {
             return;
@@ -320,7 +328,10 @@ impl<R: ReadAt + 'static> SectionApp<R> {
         let flip = self.state.style.polarity == Polarity::Reversed;
         let row_h = rect.height() / s.height as f32;
         let painter = ui.painter();
-        for c in 0..s.width {
+        for (c, t) in traces.iter().enumerate().take(s.width) {
+            if t.is_none() {
+                continue;
+            }
             let xc = rect.min.x + (c as f32 + 0.5) * spacing;
             let pts: Vec<Pos2> = (0..s.height)
                 .map(|r| {
@@ -395,9 +406,13 @@ fn wiggle_label(w: Wiggle) -> &'static str {
 
 fn ticks(a: &Axis, n: usize) -> impl Iterator<Item = (f32, String)> + '_ {
     let len = a.labels.len();
-    let k = n.clamp(2, len.max(2));
+    let k = match len {
+        0 => 0,
+        1 => 1,
+        _ => n.clamp(2, len),
+    };
     (0..k).map(move |i| {
-        let p = i * (len - 1) / (k - 1);
+        let p = if k <= 1 { 0 } else { i * (len - 1) / (k - 1) };
         ((p as f32 + 0.5) / len as f32, fmt_num(a.labels[p]))
     })
 }

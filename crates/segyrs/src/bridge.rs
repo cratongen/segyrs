@@ -118,6 +118,9 @@ unsafe extern "C" fn raw_read_at(
     len: usize,
     err: *mut RawError,
 ) -> bool {
+    if len == 0 {
+        return true;
+    }
     // SAFETY: `ctx` comes from `RawReader::export` and is alive while the
     // caller holds its reference; `buf` is the caller's `&mut [u8]` of `len`
     // bytes and `err` its exclusive `RawError`.
@@ -140,6 +143,9 @@ unsafe extern "C" fn raw_prefetch(
     n: usize,
     err: *mut RawError,
 ) -> bool {
+    if n == 0 {
+        return true;
+    }
     // SAFETY: as in `raw_read_at`; `ranges` holds `2 * n` values, start then end.
     let (reader, flat, err) = unsafe {
         (

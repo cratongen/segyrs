@@ -8,11 +8,15 @@
 //! sidecar is ignored: the open scans and replaces it. Deleting it is always
 //! safe. A failure to write it does not fail the open.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::file::TraceCols;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MAGIC: &[u8; 8] = b"SEGYRSIX";
 const VERSION: u32 = 1;
@@ -134,11 +138,15 @@ impl IndexCache {
         let Some(dir) = self.sidecar.parent() else {
             return;
         };
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .sidecar
-            .with_extension(format!("tmp{}", std::process::id()));
+            .with_extension(format!("tmp.{}.{seq}", std::process::id()));
         let written = fs::create_dir_all(dir)
-            .and_then(|()| fs::write(&tmp, &out))
+            .and_then(|()| {
+                let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                file.write_all(&out)
+            })
             .and_then(|()| fs::rename(&tmp, &self.sidecar));
         if written.is_err() {
             let _ = fs::remove_file(&tmp);

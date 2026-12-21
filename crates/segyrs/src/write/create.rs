@@ -17,6 +17,7 @@ use crate::text::TextEncoding;
 use super::binary::{self, *};
 use super::encode::{
     encode_header_value, encode_samples, field_label, reorder_samples, HeaderValues, SampleData,
+    Scalars,
 };
 use super::publish::publish;
 
@@ -207,6 +208,20 @@ pub(super) fn check_overlay(o: &Overlay<'_>, header_len: usize, n_traces: u64) -
             return Err(spec_err(format!(
                 "header field {} has {n} values for {n_traces} traces",
                 field_label(f),
+            )));
+        }
+    }
+    if let HeaderValues::Scaled {
+        values,
+        scalars: Scalars::PerTrace(s),
+    } = o.values
+    {
+        if s.len() != values.len() {
+            return Err(spec_err(format!(
+                "header field {} has {} scalars for {} values",
+                field_label(f),
+                s.len(),
+                values.len(),
             )));
         }
     }

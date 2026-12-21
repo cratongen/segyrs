@@ -22,7 +22,10 @@ pub struct RegularAxes {
 
 impl RegularAxes {
     pub fn cells(&self) -> usize {
-        self.inlines.len() * self.crosslines.len() * self.offsets.len()
+        self.inlines
+            .len()
+            .saturating_mul(self.crosslines.len())
+            .saturating_mul(self.offsets.len())
     }
 
     /// inline, crossline, offset when there is more than one, then samples.
@@ -57,6 +60,13 @@ struct Axis {
 
 impl Axis {
     fn of(values: &[i32], traces: &[u64]) -> Self {
+        if traces.is_empty() {
+            return Self {
+                min: 0,
+                step: 1,
+                len: 0,
+            };
+        }
         let min = traces
             .par_iter()
             .map(|&t| i64::from(values[t as usize]))
@@ -76,6 +86,14 @@ impl Axis {
             min,
             step,
             len: ((max - min) / step + 1) as u64,
+        }
+    }
+
+    fn max_label(&self) -> i64 {
+        if self.len == 0 {
+            self.min
+        } else {
+            self.min + (self.len - 1) as i64 * self.step
         }
     }
 
@@ -114,14 +132,22 @@ pub fn regular_axes<R: ReadAt>(file: &File<R>, traces: &[u64]) -> Result<Regular
 }
 
 fn distinct_offsets<R: ReadAt>(file: &File<R>, traces: &[u64]) -> Vec<i32> {
+    if traces.is_empty() {
+        return Vec::new();
+    }
     let off = file.offset();
     let mut offsets: Vec<i32> = traces.par_iter().map(|&t| off[t as usize]).collect();
     offsets.par_sort_unstable();
     offsets.dedup();
-    if offsets.is_empty() {
-        offsets.push(0);
-    }
     offsets
+}
+
+fn grid_overflow(il: &Axis, xl: &Axis, n_traces: u64) -> Error {
+    Error::Geometry {
+        min: il.min.min(xl.min),
+        max: il.max_label().max(xl.max_label()),
+        n_traces,
+    }
 }
 
 /// Check `cells * per_cell + index` against the budget before allocating the
@@ -133,16 +159,54 @@ fn plan<R: ReadAt>(
     budget: Budget,
 ) -> Result<(Plan, u64)> {
     check_traces(file, traces)?;
+    if traces.is_empty() {
+        return Ok((
+            Plan {
+                axes: RegularAxes {
+                    inlines: Vec::new(),
+                    crosslines: Vec::new(),
+                    offsets: Vec::new(),
+                },
+                placed: Vec::new(),
+            },
+            budget.get(),
+        ));
+    }
     let (il, xl) = (
         Axis::of(file.inline(), traces),
         Axis::of(file.crossline(), traces),
     );
     let offsets = distinct_offsets(file, traces);
     let n_off = offsets.len() as u128;
-    let cells = u128::from(il.len) * u128::from(xl.len) * n_off;
-    let labels = (u128::from(il.len) + u128::from(xl.len)) * 4;
-    let need = cells * per_cell + traces.len() as u128 * 16 + labels;
-    budget.check(need, "the dense grid")?;
+    let cells = u128::from(il.len)
+        .checked_mul(u128::from(xl.len))
+        .and_then(|v| v.checked_mul(n_off))
+        .ok_or_else(|| grid_overflow(&il, &xl, traces.len() as u64))?;
+    let labels = u128::from(il.len)
+        .checked_add(u128::from(xl.len))
+        .and_then(|v| v.checked_mul(4));
+    let trace_bytes = (traces.len() as u128).checked_mul(16);
+    let need = cells
+        .checked_mul(per_cell)
+        .and_then(|g| trace_bytes.and_then(|t| g.checked_add(t)))
+        .and_then(|gt| labels.and_then(|l| gt.checked_add(l)));
+    let need = match need {
+        Some(need) => {
+            budget.check(need, "the dense grid")?;
+            need
+        }
+        None => {
+            budget.check(u128::MAX, "the dense grid")?;
+            unreachable!("u128::MAX always exceeds u64 budget");
+        }
+    };
+    if usize::try_from(cells).is_err()
+        || u64::try_from(cells).is_err()
+        || usize::try_from(il.len).is_err()
+        || usize::try_from(xl.len).is_err()
+    {
+        return Err(grid_overflow(&il, &xl, traces.len() as u64));
+    }
     let axes = RegularAxes {
         inlines: il.labels(),
         crosslines: xl.labels(),
@@ -150,15 +214,22 @@ fn plan<R: ReadAt>(
     };
     let (ils, xls, offs) = (file.inline(), file.crossline(), file.offset());
     let n_xl = xl.len;
+    let n_off_u64 = n_off as u64;
     let mut placed: Vec<(u64, u64)> = traces
         .par_iter()
-        .map(|&t| {
+        .map(|&t| -> Result<(u64, u64)> {
             let i = t as usize;
             let o = axes.offsets.binary_search(&offs[i]).unwrap_or(0) as u64;
-            let cell = (il.index(ils[i]) * n_xl + xl.index(xls[i])) * n_off as u64 + o;
-            (cell, t)
+            let cell = il
+                .index(ils[i])
+                .checked_mul(n_xl)
+                .and_then(|v| v.checked_add(xl.index(xls[i])))
+                .and_then(|v| v.checked_mul(n_off_u64))
+                .and_then(|v| v.checked_add(o))
+                .ok_or_else(|| grid_overflow(&il, &xl, traces.len() as u64))?;
+            Ok((cell, t))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     placed.par_sort_unstable();
     if let Some(pair) = placed.par_windows(2).find_first(|w| w[0].0 == w[1].0) {
         let t = pair[1].1 as usize;
@@ -208,33 +279,46 @@ pub fn to_regular<R: ReadAt>(
     let fill_bytes = encode_value(fill, format, order, Round::Nearest)?;
     let cells = plan.axes.cells();
     let per_chunk = (left / ((ns * (w + dw)).max(1) as u64)).max(1) as usize;
-    samples.reserve_exact(cells * ns);
+    let total_samples = match cells.checked_mul(ns) {
+        Some(n) => n,
+        None => {
+            budget.check(u128::MAX, "the dense grid")?;
+            unreachable!("u128::MAX always exceeds u64 budget");
+        }
+    };
+    samples.reserve_exact(total_samples);
     let mut mask = vec![false; cells];
     let row = ns * w;
-    let mut raw = vec![0u8; per_chunk.min(cells) * row];
-    for c0 in (0..cells).step_by(per_chunk) {
-        let c1 = (c0 + per_chunk).min(cells);
-        let buf = &mut raw[..(c1 - c0) * row];
-        mask[c0..c1]
-            .par_iter_mut()
-            .zip(buf.par_chunks_mut(row.max(1)))
-            .enumerate()
-            .try_for_each_init(Vec::new, |tmp, (i, (m, out))| -> Result<()> {
-                match plan.trace_at((c0 + i) as u64) {
-                    Some(t) => {
-                        read_window(file, t, 0, ns, tmp)?;
-                        out.copy_from_slice(tmp);
-                        *m = true;
-                    }
-                    None => {
-                        for s in out.chunks_exact_mut(w) {
-                            s.copy_from_slice(&fill_bytes);
+    if row == 0 {
+        mask.par_iter_mut().enumerate().for_each(|(c, m)| {
+            *m = plan.trace_at(c as u64).is_some();
+        });
+    } else {
+        let mut raw = vec![0u8; per_chunk.min(cells) * row];
+        for c0 in (0..cells).step_by(per_chunk) {
+            let c1 = (c0 + per_chunk).min(cells);
+            let buf = &mut raw[..(c1 - c0) * row];
+            mask[c0..c1]
+                .par_iter_mut()
+                .zip(buf.par_chunks_mut(row))
+                .enumerate()
+                .try_for_each_init(Vec::new, |tmp, (i, (m, out))| -> Result<()> {
+                    match plan.trace_at((c0 + i) as u64) {
+                        Some(t) => {
+                            read_window(file, t, 0, ns, tmp)?;
+                            out.copy_from_slice(tmp);
+                            *m = true;
+                        }
+                        None => {
+                            for s in out.chunks_exact_mut(w) {
+                                s.copy_from_slice(&fill_bytes);
+                            }
                         }
                     }
-                }
-                Ok(())
-            })?;
-        samples.extend(par_decode(buf, format, order, file.gain()));
+                    Ok(())
+                })?;
+            samples.extend(par_decode(buf, format, order, file.gain()));
+        }
     }
     Ok(Regular {
         shape: plan.axes.shape(ns),

@@ -433,15 +433,26 @@ impl<R: ReadAt + 'static> Source<R> {
         }
     }
 
+    fn vertical(&self) -> Dim {
+        self.dims.last().copied().unwrap_or(Dim::Time)
+    }
+
     /// Exact file value of one sample, for a cursor readout of formats that
     /// f32 cannot hold. Reads one sample.
     pub fn sample_f64(&self, trace: u32, sample: usize) -> Result<f64> {
         let n = self.file.layout().n_traces;
-        if u64::from(trace) >= n || sample >= self.decoder.ns {
+        if u64::from(trace) >= n {
             return Err(Error::Index {
                 dim: Dim::Trace,
                 index: trace as usize,
                 len: n as usize,
+            });
+        }
+        if sample >= self.decoder.ns {
+            return Err(Error::Index {
+                dim: self.vertical(),
+                index: sample,
+                len: self.decoder.ns,
             });
         }
         let mut out = [0f64];

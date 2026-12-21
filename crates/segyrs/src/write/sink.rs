@@ -15,6 +15,7 @@ use crate::endian::{self, Endian};
 use crate::error::{Error, Result};
 use crate::ops::{OutputSpec, TraceSink};
 
+use super::binary::TEXT_BYTES;
 use super::publish::{preallocate, TempFile};
 
 /// Writes a [`TraceSink`] stream to a new SEG-Y file, published atomically.
@@ -74,18 +75,31 @@ impl TraceSink for FileSink {
         if self.open.is_some() {
             return Err(Error::Spec("FileSink: begin called twice".into()));
         }
+        if spec.textual.len() < TEXT_BYTES {
+            return Err(Error::Spec(format!(
+                "FileSink: textual header is {} bytes, need at least {TEXT_BYTES}",
+                spec.textual.len()
+            )));
+        }
         let (tmp, file) = TempFile::create(&self.dest)?;
         let head = (spec.textual.len() + spec.binary.len()) as u64;
         let trace_len = spec.trace_len() as u64;
         if let Some(n) = spec.n_traces {
-            preallocate(&file, head + n * trace_len)?;
+            let total = n
+                .checked_mul(trace_len)
+                .and_then(|b| head.checked_add(b))
+                .ok_or_else(|| Error::Spec("FileSink: output size overflows u64".into()))?;
+            preallocate(&file, total)?;
         }
         let rev2_count = spec.binary.len() >= 320
             && spec.binary[300] >= 2
             && spec.binary[312..320].iter().any(|&b| b != 0);
         let mut out = BufWriter::with_capacity(1 << 20, file);
-        out.write_all(&spec.textual)?;
+        out.write_all(&spec.textual[..TEXT_BYTES])?;
         out.write_all(&spec.binary)?;
+        if spec.textual.len() > TEXT_BYTES {
+            out.write_all(&spec.textual[TEXT_BYTES..])?;
+        }
         self.bytes = head;
         self.traces = 0;
         self.open = Some(Open {

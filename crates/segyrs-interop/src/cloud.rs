@@ -72,6 +72,8 @@ impl Default for ReaderOptions {
     }
 }
 
+const MAX_REQUEST_TIMEOUT_SECS: f64 = 86_400.0 * 365.0;
+
 impl ReaderOptions {
     /// Keys this reader consumes from a `storage_options` map.
     pub const KEYS: [&'static str; 7] = [
@@ -100,18 +102,30 @@ impl ReaderOptions {
         };
         match key {
             "block_size" => self.block_size = pos()?,
-            "readahead" => self.readahead = int()? as usize,
+            "readahead" => {
+                self.readahead = usize::try_from(int()?).map_err(|_| bad("too large"))?;
+            }
             "coalesce_gap" => self.coalesce_gap = int()?,
-            "concurrency" => self.concurrency = pos()? as usize,
+            "concurrency" => {
+                let n = usize::try_from(pos()?).map_err(|_| bad("too large"))?;
+                if n > Semaphore::MAX_PERMITS {
+                    return Err(bad("exceeds maximum concurrency"));
+                }
+                self.concurrency = n;
+            }
             "cache_bytes" => self.cache_bytes = Some(int()?),
             "request_timeout" => {
                 let secs = value
                     .trim()
                     .parse::<f64>()
                     .ok()
-                    .filter(|s| s.is_finite() && *s > 0.0)
-                    .ok_or_else(|| bad("seconds must be a positive number"))?;
-                self.request_timeout = Duration::from_secs_f64(secs);
+                    .filter(|s| s.is_finite() && *s > 0.0 && *s <= MAX_REQUEST_TIMEOUT_SECS)
+                    .ok_or_else(|| bad("seconds must be a positive finite number"))?;
+                let dur = Duration::try_from_secs_f64(secs)
+                    .ok()
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(|| bad("seconds must be a positive duration"))?;
+                self.request_timeout = dur;
             }
             "retries" => {
                 self.retries = u32::try_from(int()?).map_err(|_| bad("too large"))?;
@@ -164,6 +178,19 @@ impl ObjectReader {
         path: StorePath,
         options: ReaderOptions,
     ) -> Result<Self> {
+        if options.block_size == 0 {
+            return Err(invalid("block_size must be greater than zero".into()));
+        }
+        if options.concurrency == 0 || options.concurrency > Semaphore::MAX_PERMITS {
+            return Err(invalid(format!(
+                "concurrency {} must be in 1..={}",
+                options.concurrency,
+                Semaphore::MAX_PERMITS
+            )));
+        }
+        if options.request_timeout.is_zero() {
+            return Err(invalid("request_timeout must be greater than zero".into()));
+        }
         let head_store = Arc::clone(&store);
         let head_path = path.clone();
         let meta =
@@ -174,7 +201,7 @@ impl ObjectReader {
                 store,
                 path,
                 len: meta.size,
-                permits: Arc::new(Semaphore::new(options.concurrency.max(1))),
+                permits: Arc::new(Semaphore::new(options.concurrency)),
                 opts: options,
                 cap,
                 cache: Mutex::new(Cache::default()),
@@ -304,7 +331,7 @@ impl Inner {
                         continue;
                     }
                     let a = cur / block * block;
-                    let b = (a + block).min(self.len);
+                    let b = a.saturating_add(block).min(self.len);
                     let sequential = a > 0 && cache.find(a - 1).is_some();
                     let mine = cache.reserve(a..b, block, false);
                     cache.evict_to(self.cap);
@@ -341,7 +368,7 @@ impl Inner {
             return;
         }
         let block = self.opts.block_size;
-        let to = from.saturating_add(n * block).min(self.len);
+        let to = from.saturating_add(n.saturating_mul(block)).min(self.len);
         let room = (self.cap / 2).saturating_sub(cache.pending_bytes);
         let to = to.min(from.saturating_add(room));
         if to <= from {
@@ -382,7 +409,7 @@ impl Inner {
     fn fetch_reserved(self: &Arc<Self>, spans: &[Range<u64>]) -> Result<Vec<(Range<u64>, Bytes)>> {
         let this = Arc::clone(self);
         let owned = spans.to_vec();
-        let results = block_on(async move {
+        let results = match block_on(async move {
             let jobs = owned.into_iter().map(|r| {
                 let this = Arc::clone(&this);
                 async move {
@@ -391,7 +418,18 @@ impl Inner {
                 }
             });
             futures::future::join_all(jobs).await
-        })?;
+        }) {
+            Ok(results) => results,
+            Err(e) => {
+                let mut cache = self.lock();
+                for range in spans {
+                    cache.remove(range.start);
+                }
+                drop(cache);
+                self.ready.notify_all();
+                return Err(e);
+            }
+        };
         let mut first_err = None;
         let mut fetched = Vec::with_capacity(results.len());
         let mut cache = self.lock();
@@ -415,6 +453,7 @@ impl Inner {
     fn spawn_fetches(self: &Arc<Self>, spans: Vec<Range<u64>>) {
         for range in spans {
             let this = Arc::clone(self);
+            let mut guard = PendingGuard::new(Arc::clone(&this), range.start);
             runtime().spawn(async move {
                 let got = this.get(range.clone()).await;
                 let mut cache = this.lock();
@@ -422,6 +461,7 @@ impl Inner {
                     Ok(data) => cache.complete(range.start, data),
                     Err(_) => cache.remove(range.start),
                 }
+                guard.disarm();
                 drop(cache);
                 this.ready.notify_all();
             });
@@ -431,11 +471,14 @@ impl Inner {
     /// Long read: block-sized requests in parallel, copied into `dst`.
     fn fetch_into(self: &Arc<Self>, start: u64, dst: &mut [u8]) -> Result<()> {
         let block = self.opts.block_size;
-        let end = start + dst.len() as u64;
-        let parts: Vec<Range<u64>> = (start..end)
-            .step_by(block as usize)
-            .map(|a| a..(a + block).min(end))
-            .collect();
+        let end = start.saturating_add(dst.len() as u64);
+        let mut parts = Vec::new();
+        let mut a = start;
+        while a < end {
+            let b = a.saturating_add(block).min(end);
+            parts.push(a..b);
+            a = b;
+        }
         let this = Arc::clone(self);
         let got = block_on(async move {
             let jobs = parts.into_iter().map(|r| {
@@ -498,6 +541,38 @@ impl Inner {
                     )))
                 }
             }
+        }
+    }
+}
+
+/// RAII cleanup for a reserved `Pending` extent on a spawned fetch task.
+/// If the task panics or is aborted before completing, `Drop` removes the
+/// slot and wakes any waiting readers so they never deadlock.
+struct PendingGuard {
+    inner: Option<Arc<Inner>>,
+    start: u64,
+}
+
+impl PendingGuard {
+    fn new(inner: Arc<Inner>, start: u64) -> Self {
+        Self {
+            inner: Some(inner),
+            start,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.inner = None;
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let mut cache = inner.lock();
+            cache.remove(self.start);
+            drop(cache);
+            inner.ready.notify_all();
         }
     }
 }

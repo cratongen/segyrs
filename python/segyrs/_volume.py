@@ -256,7 +256,9 @@ class _Source:
                 scalar = _word(raw, 214, "i2", endian)
                 delay = float(_scaled(np.array([lag]), np.array([scalar]))[0]) * 1000.0
             dt = self.file.sample_interval_us
-            self._axis = _exact(delay + np.arange(self.ns, dtype=np.float64) * dt)
+            axis = _exact(delay + np.arange(self.ns, dtype=np.float64) * dt)
+            axis.setflags(write=False)
+            self._axis = axis
         return self._axis
 
     def trace_coords(self) -> dict[str, np.ndarray]:
@@ -376,8 +378,50 @@ def _bad_dim_error(vol: Volume, dim: str, *, trace_only: bool = False) -> Except
     return ValueError(f"{dim!r} is not a {noun} (dims {vol.dims}){_fast.did_you_mean(dim, vol)}")
 
 
+def _exact_i32(value: Any) -> int | None:
+    """Return ``value`` as a Python int in i32 range if it is an exact non-bool integer."""
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value.item()
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, (int, np.integer)):
+        v = int(value)
+        return v if -(2**31) <= v <= 2**31 - 1 else None
+    if isinstance(value, (float, np.floating)):
+        v = float(value)
+        if np.isfinite(v) and v.is_integer() and -(2**31) <= v <= 2**31 - 1:
+            return int(v)
+    return None
+
+
+def _nearest_index(labels: np.ndarray, key: Any, dim: str) -> int:
+    """Index of the label closest to ``key``, without int32 subtraction overflow."""
+    if isinstance(key, np.ndarray) and key.ndim == 0:
+        key = key.item()
+    if isinstance(key, (float, np.floating)) and np.isnan(key):
+        raise _fast.label_error(dim, key, labels)
+    if (
+        labels.dtype.kind in "iu"
+        and labels.dtype.itemsize <= 4
+        and isinstance(key, (int, np.integer))
+        and not isinstance(key, (bool, np.bool_))
+    ):
+        k = int(key)
+        if -(2**62) <= k <= 2**62:
+            return int(np.argmin(np.abs(labels.astype(np.int64) - np.int64(k))))
+    lo, hi = float(labels.min()), float(labels.max())
+    fk = float(key)
+    if fk <= lo:
+        return int(np.argmin(labels))
+    if fk >= hi:
+        return int(np.argmax(labels))
+    return int(np.argmin(np.abs(labels.astype(np.float64) - fk)))
+
+
 def _label_positions(labels: np.ndarray, key: Any, method: str | None, dim: str) -> Any:
     """Labels to positions. Returns an int, a slice, or an int array."""
+    if method not in (None, "nearest"):
+        raise ValueError(f'method must be None or "nearest", not {method!r}')
     if isinstance(key, slice):
         lo, hi, step = key.start, key.stop, key.step
         if step is not None and not isinstance(step, (int, np.integer)):
@@ -399,9 +443,7 @@ def _label_positions(labels: np.ndarray, key: Any, method: str | None, dim: str)
         if method == "nearest":
             if not len(labels):
                 raise KeyError(f"{dim} has no labels")
-            return int(np.argmin(np.abs(labels - key)))
-        if method is not None:
-            raise ValueError(f'method must be None or "nearest", not {method!r}')
+            return _nearest_index(labels, key, dim)
         hit = np.flatnonzero(labels == key)
         if not len(hit):
             raise _fast.label_error(dim, key, labels)
@@ -411,6 +453,8 @@ def _label_positions(labels: np.ndarray, key: Any, method: str | None, dim: str)
 
 def _match(values: np.ndarray, key: Any, method: str | None, dim: str) -> np.ndarray:
     """Boolean mask of a coordinate along ``trace`` against a label key."""
+    if method not in (None, "nearest"):
+        raise ValueError(f'method must be None or "nearest", not {method!r}')
     if isinstance(key, slice):
         if key.step is not None:
             raise ValueError(f"{dim}: a step is not defined on a coordinate along 'trace'")
@@ -424,11 +468,17 @@ def _match(values: np.ndarray, key: Any, method: str | None, dim: str) -> np.nda
         if method == "nearest":
             if not len(values):
                 return np.zeros(0, dtype=bool)
-            return values == values[np.argmin(np.abs(values - key))]
-        if method is not None:
-            raise ValueError(f'method must be None or "nearest", not {method!r}')
+            return values == values[_nearest_index(values, key, dim)]
         return values == key
-    return np.isin(values, np.asarray(key))
+    keys = np.asarray(key).ravel()
+    if method == "nearest":
+        if not len(values) or not len(keys):
+            return np.zeros(len(values), dtype=bool)
+        targets = np.array(
+            [values[_nearest_index(values, k, dim)] for k in keys], dtype=values.dtype
+        )
+        return np.isin(values, targets)
+    return np.isin(values, keys)
 
 
 class Volume:
@@ -826,6 +876,7 @@ class Volume:
                 if isinstance(vsel, int):
                     raise ValueError(f"{dim} was already selected to one sample")
                 vsel = _compose(vsel, _positions(key, len(vsel), dim))
+                root = False
             else:
                 raise _bad_dim_error(self, dim)
         return Volume._make(
@@ -993,6 +1044,8 @@ class Volume:
         return _fast.sel_points(self, dict(indexers or {}, **kwargs), method)
 
     def _filter_traces(self, keys: dict[str, Any], method: str | None) -> Volume:
+        if method not in (None, "nearest"):
+            raise ValueError(f'method must be None or "nearest", not {method!r}')
         src = self._src
         current = self._labels["trace"]
         il, xl = keys.get("inline"), keys.get("crossline")
@@ -1006,10 +1059,13 @@ class Volume:
             and not isinstance(xl, slice)
             and method is None
         ):
-            # The parallel (inline, crossline) index: no scan over every trace (S-15).
-            hits = src.file.lookup(int(il), int(xl))
-            pos = hits if self._root else np.flatnonzero(np.isin(current, hits))
-            keys = {k: v for k, v in keys.items() if k not in ("inline", "crossline")}
+            il_i = _exact_i32(il)
+            xl_i = _exact_i32(xl)
+            if il_i is not None and xl_i is not None:
+                # The parallel (inline, crossline) index: no scan over every trace (S-15).
+                hits = src.file.lookup(il_i, xl_i)
+                pos = hits if self._root else np.flatnonzero(np.isin(current, hits))
+                keys = {k: v for k, v in keys.items() if k not in ("inline", "crossline")}
         if pos is None:
             pos = np.arange(len(current))
         if keys:
@@ -1030,7 +1086,7 @@ class Volume:
     def _vsel_index(self) -> Any:
         v = self._vsel
         if isinstance(v, range):
-            return slice(v.start, v.stop, v.step) if len(v) else slice(0, 0)
+            return slice(v.start, None if v.stop < 0 else v.stop, v.step) if len(v) else slice(0, 0)
         return v
 
     # ---- data ---------------------------------------------------------------
@@ -1074,8 +1130,11 @@ class Volume:
                 lo, hi = v[-1], v[0] + 1
                 local = np.asarray(v) - lo
         else:
-            lo, hi = int(v.min()), int(v.max()) + 1
-            local = v - lo
+            if not len(v):
+                lo, hi, local = 0, 0, slice(None)
+            else:
+                lo, hi = int(v.min()), int(v.max()) + 1
+                local = v - lo
         _segyrs.prefetch(self._src.file, flat)
         block = self._src.file.read(flat, lo, hi)
         return block[:, local].reshape(self.shape)
@@ -1718,7 +1777,7 @@ def _file_order(vol: Volume) -> np.ndarray:
     return np.ascontiguousarray(traces.reshape(-1), dtype=np.int64)
 
 
-def _positions(key: Any, n: int, dim: str) -> Any:
+def _positions(key: Any, n: int, dim: str, *, allow_mask: bool = True) -> Any:
     """Normalise a positional key: int (bounds-checked), slice, or int array."""
     if isinstance(key, slice):
         return key
@@ -1731,11 +1790,15 @@ def _positions(key: Any, n: int, dim: str) -> Any:
         return i % n
     arr = np.asarray(key)
     if arr.dtype == bool:
+        if not allow_mask:
+            raise TypeError(f"{dim}: positions must be integers, not bool")
         if arr.shape != (n,):
             raise IndexError(f"{dim}: boolean mask needs length {n}")
         return np.flatnonzero(arr)
     if not np.issubdtype(arr.dtype, np.integer) and arr.size:
         raise TypeError(f"{dim}: positions must be integers")
+    if arr.dtype == np.uint64 and arr.size and int(arr.max()) >= 2**63:
+        raise IndexError(f"{dim} positions are outside 0..{n}")
     arr = arr.astype(np.int64).ravel()
     if arr.size and (arr.min() < -n or arr.max() >= n):
         raise IndexError(f"{dim} positions are outside 0..{n}")

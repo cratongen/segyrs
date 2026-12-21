@@ -39,18 +39,48 @@ def _values(values: Any, n: int, name: str) -> np.ndarray:
     arr = arr.reshape(-1)
     if arr.shape != (n,):
         raise ValueError(f"{name}: {arr.size} values for {n} traces")
-    if arr.dtype.kind in "biu":
+    if arr.dtype.kind in "iu":
+        if arr.dtype == np.uint64 and arr.size and int(arr.max()) > np.iinfo(np.int64).max:
+            raise _segyrs.HeaderValueError(f"{name}: value {int(arr.max())} does not fit int64")
         return np.ascontiguousarray(arr, dtype=np.int64)
     if arr.dtype.kind == "f":
         return np.ascontiguousarray(arr, dtype=np.float64)
     raise TypeError(f"{name}: header values must be numbers, not {arr.dtype}")
 
 
+def _scalars(scalars: Any, n: int, name: str) -> np.ndarray:
+    arr = np.broadcast_to(np.asarray(scalars), (n,))
+    if arr.size:
+        if arr.dtype.kind == "b" or not np.issubdtype(arr.dtype, np.integer):
+            raise _segyrs.HeaderValueError(
+                f"{name}: scalars must be int16 integers, not {arr.dtype}"
+            )
+        if arr.dtype == np.uint64:
+            if int(arr.max()) > 32767:
+                raise _segyrs.HeaderValueError(
+                    f"{name}: scalar {int(arr.max())} does not fit int16"
+                )
+        elif int(arr.min()) < -32768 or int(arr.max()) > 32767:
+            bad = int(arr.min()) if int(arr.min()) < -32768 else int(arr.max())
+            raise _segyrs.HeaderValueError(f"{name}: scalar {bad} does not fit int16")
+    return np.ascontiguousarray(arr, dtype=np.int16)
+
+
+def _trace_indices(traces: Any) -> np.ndarray:
+    arr = np.asarray(traces).reshape(-1)
+    if arr.size:
+        if arr.dtype.kind == "b" or not np.issubdtype(arr.dtype, np.integer):
+            raise TypeError(f"traces must be integers, not {arr.dtype}")
+        if arr.dtype == np.uint64 and int(arr.max()) > np.iinfo(np.int64).max:
+            raise IndexError(f"trace {int(arr.max())} is outside range")
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
 def _overlay(key: Any, values: Any, n: int, fields, scalars=None) -> tuple:
     byte, dtype, name = _field(key, fields)
     vals = _values(values, n, name)
     if scalars is not None:
-        sc = np.ascontiguousarray(np.broadcast_to(np.asarray(scalars), (n,)), dtype=np.int16)
+        sc = _scalars(scalars, n, name)
         return (byte, dtype, name, vals.astype(np.float64), sc)
     return (byte, dtype, name, vals, None)
 
@@ -198,7 +228,11 @@ def create(
     data = np.asarray(data)
     if data.ndim not in (2, 3, 4):
         raise ValueError(f"data must be 2D, 3D or 4D, not {data.ndim}D")
-    if int(sample_interval_us) != sample_interval_us:
+    if isinstance(sample_interval_us, (bool, np.bool_)):
+        raise TypeError("sample_interval_us must be an integer number of microseconds, not bool")
+    if (
+        isinstance(sample_interval_us, (float, np.floating)) and not np.isfinite(sample_interval_us)
+    ) or int(sample_interval_us) != sample_interval_us:
         raise ValueError(
             f"sample_interval_us={sample_interval_us} is not a whole number of microseconds;"
             " the binary header stores the interval as an integer"
@@ -519,11 +553,7 @@ class Editor:
         >>> segyrs.open("new.sgy").coords["cdp_x"].ravel()[:2]
         array([100.5 , 200.25])
         """
-        idx = (
-            None
-            if traces is None
-            else np.ascontiguousarray(np.asarray(traces).reshape(-1), dtype=np.int64)
-        )
+        idx = None if traces is None else _trace_indices(traces)
         n = self.n_traces if idx is None else len(idx)
         overlays = [
             _overlay(k, v, n, self._fields, (scalars or {}).get(k)) for k, v in values.items()

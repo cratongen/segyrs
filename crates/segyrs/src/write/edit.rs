@@ -93,6 +93,11 @@ impl Editor {
         expect: &Expect,
     ) -> Result<Self> {
         let path = path.as_ref();
+        if path.is_dir() {
+            return Err(Error::path("open for editing", path)(
+                crate::file::is_a_directory(),
+            ));
+        }
         let file = FsOpenOptions::new()
             .read(true)
             .write(true)
@@ -108,7 +113,7 @@ impl Editor {
             options,
         )?;
         let layout = parsed.layout().clone();
-        let gain = parsed.gain();
+        let gain = options.gain;
         drop(parsed);
         let changes = expect
             .sample_format
@@ -196,7 +201,8 @@ impl Editor {
         }
         let span = hi - lo;
         let gaps = covered[lo..hi].iter().any(|c| !c);
-        let touches_ns = lo < 116 && hi > 114;
+        let touches_ns = covered[114..116].iter().any(|&c| c);
+        let touches_ext_ns = header_len >= 480 && covered[376..380].iter().any(|&c| c);
         let endian = self.layout.source_endian;
         let ns16 = u16::try_from(self.layout.n_samples).unwrap_or(0);
         let mut patches = vec![0u8; n as usize * span];
@@ -205,18 +211,48 @@ impl Editor {
             .enumerate()
             .map(|(i, patch)| -> Result<()> {
                 let trace = traces.map(|t| t[i]).unwrap_or(i as u64);
-                if gaps || touches_ns {
-                    self.file
-                        .read_exact_at(patch, self.layout.trace_offset(trace) + lo as u64)?;
+                let trace_off = self.layout.trace_offset(trace);
+                if gaps {
+                    self.file.read_exact_at(patch, trace_off + lo as u64)?;
                 }
                 for o in overlays {
                     let at = usize::from(o.field.byte - 1) - lo;
                     let dst = &mut patch[at..at + o.field.dtype.width()];
                     encode_header_value(&o.values, i, &o.field, endian, dst)?;
                 }
-                if touches_ns && lo <= 114 && hi >= 116 {
-                    let ns = endian::u16_at(patch, 114 - lo, endian);
+                if touches_ns {
+                    let mut word = [0u8; 2];
+                    if lo <= 114 && hi >= 116 {
+                        word.copy_from_slice(&patch[114 - lo..116 - lo]);
+                    } else {
+                        self.file.read_exact_at(&mut word, trace_off + 114)?;
+                        for (idx, dst) in word.iter_mut().enumerate() {
+                            let b = 114 + idx;
+                            if (lo..hi).contains(&b) {
+                                *dst = patch[b - lo];
+                            }
+                        }
+                    }
+                    let ns = endian::u16_at(&word, 0, endian);
                     if ns != 0 && ns != ns16 {
+                        return Err(Error::FormatChange);
+                    }
+                }
+                if touches_ext_ns {
+                    let mut word = [0u8; 4];
+                    if lo <= 376 && hi >= 380 {
+                        word.copy_from_slice(&patch[376 - lo..380 - lo]);
+                    } else {
+                        self.file.read_exact_at(&mut word, trace_off + 376)?;
+                        for (idx, dst) in word.iter_mut().enumerate() {
+                            let b = 376 + idx;
+                            if (lo..hi).contains(&b) {
+                                *dst = patch[b - lo];
+                            }
+                        }
+                    }
+                    let ext_ns = endian::u32_at(&word, 0, endian);
+                    if ext_ns != 0 && ext_ns != self.layout.n_samples {
                         return Err(Error::FormatChange);
                     }
                 }
@@ -304,6 +340,9 @@ impl Editor {
             });
         }
         let format = self.layout.sample_format;
+        if format == SampleFormat::FixedGain && self.gain.is_none() {
+            return Err(Error::Format4NeedsGain);
+        }
         let mut buf = vec![0u8; data.len() * format.width()];
         encode_samples(data, format, self.layout.source_endian, self.gain, &mut buf)
             .map_err(|bad| bad.into_error(trace, format))?;
@@ -325,7 +364,7 @@ impl Editor {
         };
         if rest != 0 || (len == 0 && ns > 0) {
             return Err(Error::TraceLength {
-                trace: first + count,
+                trace: first.saturating_add(count),
                 expected: u64::from(ns),
                 got: rest,
             });
@@ -333,8 +372,17 @@ impl Editor {
         if count == 0 {
             return Ok(());
         }
-        self.check_trace(first + count - 1)?;
+        let last = first.checked_add(count - 1).ok_or_else(|| {
+            Error::Spec(format!(
+                "trace range {first}.. overflows (file has {} traces)",
+                self.layout.n_traces
+            ))
+        })?;
+        self.check_trace(last)?;
         let format = self.layout.sample_format;
+        if format == SampleFormat::FixedGain && self.gain.is_none() {
+            return Err(Error::Format4NeedsGain);
+        }
         let endian = self.layout.source_endian;
         let width = ns as usize * format.width();
         let mut buf = vec![0u8; count as usize * width];

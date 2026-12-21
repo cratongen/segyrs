@@ -107,6 +107,9 @@ impl Zoom {
     /// Positions of `n` inside the fractions `r`. The tolerance keeps
     /// `range(fractions(a..b, n), n) == a..b` despite rounding.
     pub fn range(r: (f64, f64), n: usize) -> Range<usize> {
+        if n == 0 {
+            return 0..0;
+        }
         const EPS: f64 = 1e-9;
         let lo = ((r.0 * n as f64 + EPS).floor() as usize).min(n.saturating_sub(1));
         let hi = ((r.1 * n as f64 - EPS).ceil() as usize).clamp(lo + 1, n);
@@ -287,7 +290,7 @@ impl<R: ReadAt + 'static> ViewState<R> {
     /// One-line description of the cell under plot pixel `(px, py)`.
     pub fn readout(&self, px: usize, py: usize) -> Option<String> {
         let s = self.section.as_ref()?;
-        let (c, r) = s.cell_at(px, py);
+        let (c, r) = s.cell_at(px, py)?;
         let label = |a: &segyrs_draw::Axis, b: usize| {
             let p = a.bin(b);
             let lo = fmt_num(a.labels[p.start]);
