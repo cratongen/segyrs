@@ -491,7 +491,8 @@ fn zarr_export_from_remote_reader_and_to_object_store() {
     let sink = ObjectSink::new(Arc::clone(&store), StorePath::from("out.zarr"));
     export(&remote, &sink, &ZarrOptions::default()).unwrap();
     for (rel, bytes) in &want {
-        let key = StorePath::from(format!("out.zarr/{}", rel.display()));
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        let key = StorePath::from(format!("out.zarr/{rel_posix}"));
         let got = futures::executor::block_on(async {
             store.get(&key).await.unwrap().bytes().await.unwrap()
         });

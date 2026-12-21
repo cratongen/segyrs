@@ -39,11 +39,15 @@ pub trait Sink: Send + Sync {
 /// A local directory store.
 pub struct DirSink {
     root: PathBuf,
+    mkdir: std::sync::Mutex<()>,
 }
 
 impl DirSink {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            mkdir: std::sync::Mutex::new(()),
+        }
     }
 }
 
@@ -51,7 +55,10 @@ impl Sink for DirSink {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
         let path = self.root.join(key);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            if !dir.is_dir() {
+                let _guard = self.mkdir.lock().unwrap_or_else(|e| e.into_inner());
+                std::fs::create_dir_all(dir)?;
+            }
         }
         std::fs::write(path, bytes)?;
         Ok(())
