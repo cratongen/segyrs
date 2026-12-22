@@ -27,21 +27,42 @@ fn value_err(e: segyrs::Error) -> PyErr {
     PyValueError::new_err(bridge::python_error(&e).1)
 }
 
-/// Trace numbers from an int64 array, checked against `n`.
-pub(crate) fn trace_list(traces: &PyReadonlyArray1<'_, i64>, n: u64) -> PyResult<Vec<u64>> {
-    traces
-        .as_slice()?
-        .iter()
-        .map(|&t| {
-            if t < 0 || t as u64 >= n {
-                Err(PyIndexError::new_err(format!(
-                    "trace {t} is outside 0..{n}"
-                )))
-            } else {
-                Ok(t as u64)
-            }
-        })
-        .collect()
+/// Validate that every trace number in `raw` is in `0..n` and reinterpret as `&[u64]`
+/// with zero allocation and zero copy.
+pub(crate) fn validate_traces_as_u64(raw: &[i64], n: u64) -> Result<&[u64], i64> {
+    // Any negative `i64` casts to `>= (i64::MAX as u64) + 1`, so clamping the
+    // upper bound makes the single unsigned comparison reject negatives and
+    // values `>= n` branchlessly for all `n: u64`.
+    let limit = n.min((i64::MAX as u64) + 1);
+    for &t in raw {
+        if (t as u64) >= limit {
+            return Err(t);
+        }
+    }
+    // SAFETY: Every element `t` satisfies `0 <= t <= i64::MAX`, so its bit
+    // pattern is identical as `u64`. `i64` and `u64` share size (8) and
+    // alignment (8), and the returned slice borrows `raw` immutably.
+    Ok(unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u64>(), raw.len()) })
+}
+
+pub(crate) fn trace_index_err(bad: i64, n: u64) -> PyErr {
+    PyIndexError::new_err(format!("trace {bad} is outside 0..{n}"))
+}
+
+/// Error returned from a `py.detach` closure that validates trace indices
+/// before calling a `segyrs` core operation.
+pub(crate) enum TraceRunErr {
+    Index(i64),
+    Core(segyrs::Error),
+}
+
+impl TraceRunErr {
+    pub(crate) fn into_py(self, n: u64) -> PyErr {
+        match self {
+            Self::Index(bad) => trace_index_err(bad, n),
+            Self::Core(err) => to_py(err),
+        }
+    }
 }
 
 /// One header field to write, as Python hands it over:
@@ -209,21 +230,10 @@ fn write_from(
 ) -> PyResult<u64> {
     let src = &file.inner;
     let layout = src.layout();
-    let list = traces
-        .as_ref()
-        .map(|t| trace_list(t, layout.n_traces))
-        .transpose()?;
+    let n = layout.n_traces;
+    let raw_traces = traces.as_ref().map(|t| t.as_slice()).transpose()?;
     let held_overlays = hold_overlays(overlays)?;
-    let mut spec = NewFile::from_file(src).map_err(to_py)?;
-    if let Some(list) = &list {
-        spec.n_traces = list.len() as u64;
-    }
-    spec.n_samples = n_samples.unwrap_or(layout.n_samples - first_sample.min(layout.n_samples));
-    if let Some(s) = spec.source.as_mut() {
-        s.traces = list.as_deref();
-        s.first_sample = first_sample;
-    }
-    spec.overlays = self::overlays(&held_overlays)?;
+    let ov = self::overlays(&held_overlays)?;
     let options = WriteOptions {
         sample_format: sample_format
             .map(bridge::parse_format)
@@ -236,8 +246,25 @@ fn write_from(
         sync,
         ..WriteOptions::default()
     };
-    py.detach(|| w::create(&path, &spec, &options))
-        .map_err(to_py)
+    let target_ns = n_samples.unwrap_or(layout.n_samples - first_sample.min(layout.n_samples));
+    py.detach(|| {
+        let list = raw_traces
+            .map(|r| validate_traces_as_u64(r, n))
+            .transpose()
+            .map_err(TraceRunErr::Index)?;
+        let mut spec = NewFile::from_file(src).map_err(TraceRunErr::Core)?;
+        if let Some(list) = list {
+            spec.n_traces = list.len() as u64;
+        }
+        spec.n_samples = target_ns;
+        if let Some(s) = spec.source.as_mut() {
+            s.traces = list;
+            s.first_sample = first_sample;
+        }
+        spec.overlays = ov;
+        w::create(&path, &spec, &options).map_err(TraceRunErr::Core)
+    })
+    .map_err(|e| e.into_py(n))
 }
 
 /// Check the file's structure. Returns its layout, or raises `ValidationError`.
@@ -310,15 +337,20 @@ impl Editor {
         traces: Option<PyReadonlyArray1<'_, i64>>,
     ) -> PyResult<()> {
         let ed = self.get()?;
-        let list = traces
-            .as_ref()
-            .map(|t| trace_list(t, ed.layout().n_traces))
-            .transpose()?;
+        let n = ed.layout().n_traces;
+        let raw_traces = traces.as_ref().map(|t| t.as_slice()).transpose()?;
         let held = hold_overlays(overlays)?;
         let ov = self::overlays(&held)?;
         let ed = &*ed;
-        py.detach(|| ed.write_header_columns(&ov, list.as_deref()))
-            .map_err(to_py)
+        py.detach(|| {
+            let list = raw_traces
+                .map(|r| validate_traces_as_u64(r, n))
+                .transpose()
+                .map_err(TraceRunErr::Index)?;
+            ed.write_header_columns(&ov, list)
+                .map_err(TraceRunErr::Core)
+        })
+        .map_err(|e| e.into_py(n))
     }
 
     /// Samples of traces `first .. first + len(samples)`, encoded in the file's format.

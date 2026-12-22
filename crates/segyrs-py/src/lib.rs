@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyReadonlyArray1};
+use numpy::ndarray::{Array2, ArrayView1};
+use numpy::{npyffi, IntoPyArray, PyArray1, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::create_exception;
 use pyo3::exceptions::{
     PyException, PyFileNotFoundError, PyIsADirectoryError, PyMemoryError, PyOSError,
@@ -242,6 +242,26 @@ fn column(py: Python<'_>, values: ColumnValues) -> Py<PyAny> {
     col!(I8, I16, I32, I64, U16, U32, F64)
 }
 
+/// Borrow an immutable slice owned by `owner` as a read-only 1-D NumPy array
+/// with zero allocation and zero copy. `owner` is attached as the array's
+/// `base` so the backing storage stays alive for the lifetime of any view.
+///
+/// # Safety
+/// The memory backing `slice` must remain valid, unmoved, and immutable for as
+/// long as `owner` is alive.
+unsafe fn readonly_view<'py, T: numpy::Element>(
+    slice: &[T],
+    owner: Bound<'py, PyAny>,
+) -> Bound<'py, PyArray1<T>> {
+    let view = ArrayView1::from(slice);
+    let arr = PyArray1::borrow_from_array(&view, owner);
+    // Clear NPY_ARRAY_WRITEABLE before returning so Python cannot mutate
+    // immutable Rust storage.
+    (*npyffi::_PyArray_GET_ITEM_DATA(arr.as_array_ptr().cast_const())).flags &=
+        !npyffi::NPY_ARRAY_WRITEABLE;
+    arr
+}
+
 macro_rules! header_dtypes {
     ($($var:ident => ($name:literal, $short:literal)),* $(,)?) => {
         fn header_dtype(name: &str) -> PyResult<HeaderDtype> {
@@ -419,36 +439,65 @@ impl File {
         Ok(PyBytes::new(py, &bytes))
     }
 
-    fn geometry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let g = self.inner.geometry();
+    fn geometry<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        let f = &slf.get().inner;
+        let g = f.geometry();
         let axes: Vec<&str> = g.axes.iter().map(|a| a.as_str()).collect();
-        let flat: Vec<i32> = g.missing_pairs.iter().flat_map(|&(i, x)| [i, x]).collect();
+        let mut flat = Vec::with_capacity(g.missing_pairs.len() * 2);
+        for &(i, x) in &g.missing_pairs {
+            flat.push(i);
+            flat.push(x);
+        }
         let pairs = Array2::from_shape_vec((g.missing_pairs.len(), 2), flat)
             .map_err(|e| SegyrsError::new_err(e.to_string()))?;
+        // SAFETY: `File` is a frozen `#[pyclass]`; `g.inlines`, `g.crosslines`,
+        // and `g.offsets` are immutable `Vec`s owned by `self.inner.geometry`
+        // that never reallocate or mutate after open, and `slf` is attached as
+        // each array's `base`. `readonly_view` clears `NPY_ARRAY_WRITEABLE`.
+        let inlines = unsafe { readonly_view(&g.inlines, slf.clone().into_any()) };
+        let crosslines = unsafe { readonly_view(&g.crosslines, slf.clone().into_any()) };
+        let offsets = unsafe { readonly_view(&g.offsets, slf.clone().into_any()) };
         Ok(py_dict!(
             py,
             "kind" => g.kind.as_str(),
             "inline_byte" => g.inline_byte,
             "crossline_byte" => g.crossline_byte,
             "offset_byte" => g.offset_byte,
-            "inlines" => g.inlines.clone().into_pyarray(py),
-            "crosslines" => g.crosslines.clone().into_pyarray(py),
-            "offsets" => g.offsets.clone().into_pyarray(py),
+            "inlines" => inlines,
+            "crosslines" => crosslines,
+            "offsets" => offsets,
             "axes" => axes,
             "missing_pairs" => pairs.into_pyarray(py),
-            "source" => self.inner.geometry_source().as_str(),
+            "source" => f.geometry_source().as_str(),
         ))
     }
 
-    /// The header words open scanned, as numpy arrays. After an assumed-grid
-    /// open this is the full header scan, which also checks the grid.
-    fn scanned_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let f = &self.inner;
-        py.detach(|| f.verify_geometry()).map_err(to_py)?;
+    /// The header words open scanned, as read-only zero-copy numpy views.
+    /// After an assumed-grid open this runs the full header scan, which also
+    /// checks the grid.
+    fn scanned_columns<'py>(slf: Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        let py = slf.py();
+        let f = &slf.get().inner;
+        py.detach(|| {
+            f.verify_geometry()?;
+            // Ensure the OnceLock<TraceCols> is initialized with the GIL detached.
+            let _ = f.inline();
+            Ok(())
+        })
+        .map_err(to_py)?;
         let d = PyDict::new(py);
         macro_rules! put {
             ($($k:ident),*) => {
-                $(d.set_item(stringify!($k), f.$k().to_vec().into_pyarray(py))?;)*
+                $(
+                    // SAFETY: `File` is a frozen `#[pyclass]`; `f.$k()` borrows
+                    // an immutable `Vec` inside `OnceLock<TraceCols>` that never
+                    // reallocates or mutates once initialized, and `slf` is set
+                    // as the array's `base`. `readonly_view` clears
+                    // `NPY_ARRAY_WRITEABLE`.
+                    let arr = unsafe { readonly_view(f.$k(), slf.clone().into_any()) };
+                    d.set_item(stringify!($k), arr)?;
+                )*
             };
         }
         put!(inline, crossline, offset, scalco, cdp_x, cdp_y, trace_id);
@@ -494,11 +543,18 @@ impl File {
         start: usize,
         stop: usize,
     ) -> PyResult<Py<PyAny>> {
-        let list = write::trace_list(&traces, self.inner.layout().n_traces)?;
-        let rows = list.len();
+        let raw = traces.as_slice()?;
+        let n = self.inner.layout().n_traces;
+        let rows = raw.len();
         let samples = py
-            .detach(|| self.inner.read_window(&list, start, stop))
-            .map_err(to_py)?;
+            .detach(|| {
+                let list =
+                    write::validate_traces_as_u64(raw, n).map_err(write::TraceRunErr::Index)?;
+                self.inner
+                    .read_window(list, start, stop)
+                    .map_err(write::TraceRunErr::Core)
+            })
+            .map_err(|e| e.into_py(n))?;
         samples_2d(py, samples, rows, stop.saturating_sub(start))
     }
 

@@ -81,22 +81,27 @@ def _overlay(key: Any, values: Any, n: int, fields, scalars=None) -> tuple:
     vals = _values(values, n, name)
     if scalars is not None:
         sc = _scalars(scalars, n, name)
-        return (byte, dtype, name, vals.astype(np.float64), sc)
+        return (byte, dtype, name, vals.astype(np.float64, copy=False), sc)
     return (byte, dtype, name, vals, None)
 
 
 def _overlays(headers: Mapping[Any, Any], n: int) -> list[tuple]:
     """Overlays for ``create``: float coordinates are scaled by ``scalco``/``scalel`` when given."""
     fields = _standard_fields()
+    scaled_cache: dict[str, np.ndarray] = {}
     out = []
     for key, values in headers.items():
         scalar = _SCALED_BY.get(key) if isinstance(key, str) else None
-        scalars = (
-            _values(headers[scalar], n, scalar)
-            if scalar in headers and np.asarray(values).dtype.kind == "f"
-            else None
-        )
-        out.append(_overlay(key, values, n, fields, scalars))
+        if scalar is not None and scalar in headers and np.asarray(values).dtype.kind == "f":
+            sc = scaled_cache.get(scalar)
+            if sc is None:
+                sc = _scalars(_values(headers[scalar], n, scalar), n, scalar)
+                scaled_cache[scalar] = sc
+            byte, dtype, name = _field(key, fields)
+            vals = _values(values, n, name)
+            out.append((byte, dtype, name, vals.astype(np.float64, copy=False), sc))
+        else:
+            out.append(_overlay(key, values, n, fields, None))
     return out
 
 
@@ -246,14 +251,29 @@ def create(
         names = ("inline", "crossline", "offset")[: data.ndim - 1]
         axes = []
         for size, name in zip(lead, names, strict=True):
-            ax = np.arange(1, size + 1) if given[name] is None else np.asarray(given[name])
+            ax = (
+                np.arange(1, size + 1, dtype=np.int64)
+                if given[name] is None
+                else np.asarray(given[name])
+            )
             if ax.shape != (size,):
                 raise ValueError(f"{name} labels: {ax.size} for an axis of {size}")
             axes.append(ax)
-        grids = np.meshgrid(*axes, indexing="ij")
-        labels = {name: g.reshape(-1) for name, g in zip(names, grids, strict=True)}
-        if data.ndim == 3 and offset is not None:
-            labels["offset"] = offset
+        if data.ndim == 3:
+            nil, nxl = lead
+            labels = {
+                "inline": np.repeat(axes[0], nxl),
+                "crossline": np.tile(axes[1], nil),
+            }
+            if offset is not None:
+                labels["offset"] = offset
+        else:
+            nil, nxl, noff = lead
+            labels = {
+                "inline": np.repeat(axes[0], nxl * noff),
+                "crossline": np.tile(np.repeat(axes[1], noff), nil),
+                "offset": np.tile(axes[2], nil * nxl),
+            }
     merged: dict[Any, Any] = {**labels, **(headers or {})}
     dest = os.fspath(path)
     written = _segyrs.create(

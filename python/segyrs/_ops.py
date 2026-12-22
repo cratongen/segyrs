@@ -41,7 +41,7 @@ def _predicate(field: str, key: Any) -> tuple:
         lo, hi = key
         return (field, None if lo is None else float(lo), None if hi is None else float(hi), None)
     values = np.asarray(key, dtype=np.float64).reshape(-1)
-    return (field, None, None, [float(x) for x in values])
+    return (field, None, None, values.tolist())
 
 
 def filter(vol: Volume, **conditions: Any) -> Volume:
@@ -52,8 +52,16 @@ def filter(vol: Volume, **conditions: Any) -> Volume:
         raise ValueError("filter needs at least one field=condition")
     preds = [_predicate(f, k) for f, k in conditions.items()]
     hits = _segyrs.filter(vol._src.file, preds)
-    flat = _file_order(vol)
-    kept = flat[np.isin(flat, hits)]
+    if vol._root:
+        kept = hits
+    else:
+        flat = _file_order(vol)
+        if not len(hits) or not len(flat):
+            kept = np.empty(0, dtype=np.int64)
+        else:
+            # `hits` from Rust `ops::filter` is strictly ascending unique trace indices.
+            idx = np.minimum(np.searchsorted(hits, flat), len(hits) - 1)
+            kept = flat[hits[idx] == flat]
     kept.setflags(write=False)
     return Volume._make(
         vol._src, ("trace",), kept, {"trace": kept}, vol._vsel, {}, dict(vol._attrs), False
@@ -95,12 +103,33 @@ def slice_horizon(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Body of :meth:`Volume.slice_horizon`."""
     tshape = vol._traces.shape
-    h = np.broadcast_to(np.asarray(horizon, dtype=np.float64), tshape).reshape(-1)
     axis = vol._src.axis()
-    pos = (h - float(axis[0])) / float(vol._src.file.sample_interval_us) if len(axis) else h
-    index = np.full(pos.shape, np.iinfo(np.int64).min, dtype=np.int64)
-    ok = np.isfinite(pos) & (np.abs(pos) < float(1 << 62))
-    index[ok] = np.rint(pos[ok]).astype(np.int64)
+    h_arr = np.asarray(horizon, dtype=np.float64)
+    if h_arr.ndim == 0:
+        hv = float(h_arr.item())
+        pos_v = (hv - float(axis[0])) / float(vol._src.file.sample_interval_us) if len(axis) else hv
+        if np.isfinite(pos_v) and abs(pos_v) < float(1 << 62):
+            idx_v = int(np.rint(pos_v))
+        else:
+            idx_v = np.iinfo(np.int64).min
+        index = np.full(vol._traces.size, idx_v, dtype=np.int64)
+    else:
+        h = np.broadcast_to(h_arr, tshape).reshape(-1)
+        if len(axis):
+            pos = h - float(axis[0])
+            pos /= float(vol._src.file.sample_interval_us)
+        else:
+            pos = h
+        ok = np.isfinite(pos) & (np.abs(pos) < float(1 << 62))
+        if bool(ok.all()):
+            if pos is h:
+                index = np.rint(pos).astype(np.int64)
+            else:
+                np.rint(pos, out=pos)
+                index = pos.astype(np.int64)
+        else:
+            index = np.full(pos.shape, np.iinfo(np.int64).min, dtype=np.int64)
+            index[ok] = np.rint(pos[ok]).astype(np.int64)
     data, valid = _segyrs.slice_horizon(
         vol._src.file, _flat_traces(vol), index, int(above), int(below)
     )
@@ -118,7 +147,7 @@ def to_regular(
 ) -> Any:
     """Body of :meth:`Volume.to_regular`."""
     _whole_traces(vol, "to_regular")
-    traces = _flat_traces(vol)
+    traces = None if vol._root else _flat_traces(vol)
     if path is not None:
         cells, filled = _segyrs.to_regular_file(
             vol._src.file, os.fspath(path), traces, float(fill), budget=budget, sync=sync
@@ -198,13 +227,14 @@ def concat(
 def stats(vol: Volume) -> dict[str, float]:
     """Body of :meth:`Volume.stats`."""
     _whole_traces(vol, "stats")
-    return _segyrs.stats(vol._src.file, _flat_traces(vol))
+    return _segyrs.stats(vol._src.file, None if vol._root else _flat_traces(vol))
 
 
 def rms(vol: Volume) -> np.ndarray:
     """Body of :meth:`Volume.rms`."""
     _whole_traces(vol, "rms")
-    return _segyrs.rms(vol._src.file, _flat_traces(vol)).reshape(vol._traces.shape)
+    traces = None if (vol._root and vol._traces.flags.c_contiguous) else _flat_traces(vol)
+    return _segyrs.rms(vol._src.file, traces).reshape(vol._traces.shape)
 
 
 def clip(
@@ -223,7 +253,7 @@ def clip(
         os.fspath(path),
         float(lo),
         float(hi),
-        _file_order(vol),
+        None if vol._root else _file_order(vol),
         budget=budget,
         sync=sync,
     )

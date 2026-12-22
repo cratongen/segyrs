@@ -148,19 +148,21 @@ def _plane(
     counts = [len(_axis_labels(g)[a]) for a in axes] if g.is_grid else [src.n]
     if vol._traces.size == 0:
         return [], [], "the selection is empty"
-    pos = np.unravel_index(vol._traces, counts)
+    traces = vol._traces
+    first_pos = np.unravel_index(int(np.asarray(traces).flat[0]), counts)
     fixed: list[tuple[str, int]] = []
     ranges: list[tuple[str, int, int, int]] = []
     problem = None
     for d in ("inline", "crossline", "offset", "trace"):
         if d not in axes:
             continue
-        p = pos[axes.index(d)]
+        ax_i = axes.index(d)
         if d not in vol._tdims:
-            fixed.append((d, int(p.flat[0])))
+            fixed.append((d, int(first_pos[ax_i])))
             continue
         k = vol._tdims.index(d)
-        line = p[(0,) * k + (slice(None),) + (0,) * (p.ndim - k - 1)]
+        tr_line = traces[(0,) * k + (slice(None),) + (0,) * (traces.ndim - k - 1)]
+        line = np.unravel_index(tr_line, counts)[ax_i]
         window, why = _run(line, d, "positions")
         problem = problem or why
         ranges.append(window)

@@ -5,6 +5,7 @@
 //! budget go straight to a temp file that is renamed into place at the end.
 //! Nothing holds the whole output in memory.
 
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 
 use numpy::{IntoPyArray, PyReadonlyArray1};
@@ -15,7 +16,7 @@ use pyo3::types::{PyBool, PyDict, PyInt};
 use segyrs::ops::{self, Budget, Crop, Predicate, ResortOptions, SortKey, SortStrategy};
 use segyrs::write::FileSink;
 
-use crate::write::trace_list;
+use crate::write::{validate_traces_as_u64, TraceRunErr};
 use crate::{samples_2d, to_py, File};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -106,12 +107,54 @@ fn budget(value: Option<&Bound<'_, PyAny>>) -> PyResult<Budget> {
     Budget::fraction_of_available(f).map_err(to_py)
 }
 
-fn traces_of(file: &File, traces: Option<&PyReadonlyArray1<'_, i64>>) -> PyResult<Vec<u64>> {
-    let n = file.inner.layout().n_traces;
-    match traces {
-        Some(t) => trace_list(t, n),
-        None => Ok((0..n).collect()),
+fn run_with_traces<T: Send>(
+    py: Python<'_>,
+    n: u64,
+    traces: Option<&PyReadonlyArray1<'_, i64>>,
+    f: impl FnOnce(&[u64]) -> segyrs::Result<T> + Send,
+) -> PyResult<T> {
+    let raw = traces.map(|t| t.as_slice()).transpose()?;
+    py.detach(|| {
+        let owned;
+        let list = match raw {
+            Some(r) => validate_traces_as_u64(r, n).map_err(TraceRunErr::Index)?,
+            None => {
+                owned = (0..n).collect::<Vec<u64>>();
+                &owned
+            }
+        };
+        f(list).map_err(TraceRunErr::Core)
+    })
+    .map_err(|e| e.into_py(n))
+}
+
+fn run_with_traces_sink<T: Send>(
+    py: Python<'_>,
+    n: u64,
+    traces: Option<&PyReadonlyArray1<'_, i64>>,
+    path: &Path,
+    sync: bool,
+    f: impl FnOnce(&[u64], &mut FileSink) -> segyrs::Result<T> + Send,
+) -> PyResult<T> {
+    run_with_traces(py, n, traces, |list| {
+        let mut sink = FileSink::new(path, sync);
+        f(list, &mut sink)
+    })
+}
+
+/// Reinterpret a `Vec<u64>` of trace numbers (`< n_traces <= i64::MAX`) as
+/// `Vec<i64>` in O(1) with zero allocation and zero copy.
+fn vec_u64_to_i64(v: Vec<u64>) -> Vec<i64> {
+    const {
+        assert!(size_of::<u64>() == size_of::<i64>());
+        assert!(align_of::<u64>() == align_of::<i64>());
     }
+    debug_assert!(v.iter().all(|&t| t <= i64::MAX as u64));
+    let mut v = ManuallyDrop::new(v);
+    // SAFETY: `u64` and `i64` have identical size and alignment, `v` came from
+    // the global allocator, `ManuallyDrop` prevents double-free, and every
+    // trace index returned by `ops::filter` is `< n_traces <= i64::MAX as u64`.
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<i64>(), v.len(), v.capacity()) }
 }
 
 /// Keep `traces` and samples `start..stop` of `file`, written to `path`.
@@ -129,8 +172,9 @@ fn crop(
     budget: Option<Bound<'_, PyAny>>,
     sync: bool,
 ) -> PyResult<u64> {
-    let list = traces_of(&file, traces.as_ref())?;
-    let ns = file.inner.layout().n_samples as usize;
+    let src = &file.inner;
+    let layout = src.layout();
+    let ns = layout.n_samples as usize;
     let window = match (start, stop) {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0)..b.unwrap_or(ns)),
@@ -140,8 +184,14 @@ fn crop(
         rezero_time,
     };
     let b = self::budget(budget.as_ref())?;
-    let src = &file.inner;
-    with_sink(py, &path, sync, |s| ops::crop(src, &list, &spec, b, s))
+    run_with_traces_sink(
+        py,
+        layout.n_traces,
+        traces.as_ref(),
+        &path,
+        sync,
+        |list, s| ops::crop(src, list, &spec, b, s),
+    )
 }
 
 /// `(field, min, max, values)`.
@@ -164,7 +214,7 @@ fn filter(
         .collect();
     let src = &file.inner;
     let hits = py.detach(|| ops::filter(src, &preds)).map_err(to_py)?;
-    let hits: Vec<i64> = hits.into_iter().map(|t| t as i64).collect();
+    let hits = vec_u64_to_i64(hits);
     Ok(hits.into_pyarray(py).into_any().unbind())
 }
 
@@ -235,13 +285,17 @@ fn slice_horizon(
     above: usize,
     below: usize,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-    let list = trace_list(&traces, file.inner.layout().n_traces)?;
-    let index = index.as_slice()?;
     let src = &file.inner;
+    let n = src.layout().n_traces;
+    let raw = traces.as_slice()?;
+    let rows = raw.len();
+    let index = index.as_slice()?;
     let win = py
-        .detach(|| ops::slice_horizon(src, &list, index, above, below))
-        .map_err(to_py)?;
-    let rows = list.len();
+        .detach(|| {
+            let list = validate_traces_as_u64(raw, n).map_err(TraceRunErr::Index)?;
+            ops::slice_horizon(src, list, index, above, below).map_err(TraceRunErr::Core)
+        })
+        .map_err(|e| e.into_py(n))?;
     let data = samples_2d(py, win.samples, rows, win.width)?;
     let valid = numpy::ndarray::Array2::from_shape_vec((rows, win.width), win.valid)
         .map_err(|e| crate::SegyrsError::new_err(e.to_string()))?
@@ -270,12 +324,11 @@ fn to_regular(
     fill: f64,
     budget: Option<Bound<'_, PyAny>>,
 ) -> PyResult<RegularOut> {
-    let list = traces_of(&file, traces.as_ref())?;
     let b = self::budget(budget.as_ref())?;
     let src = &file.inner;
-    let reg = py
-        .detach(|| ops::to_regular(src, &list, fill, b))
-        .map_err(to_py)?;
+    let reg = run_with_traces(py, src.layout().n_traces, traces.as_ref(), |list| {
+        ops::to_regular(src, list, fill, b)
+    })?;
     let ns = *reg.shape.last().unwrap_or(&0);
     let rows = if ns == 0 { 0 } else { reg.mask.len() };
     let samples = samples_2d(py, reg.samples, rows, ns)?;
@@ -301,12 +354,16 @@ fn to_regular_file(
     budget: Option<Bound<'_, PyAny>>,
     sync: bool,
 ) -> PyResult<(u64, u64)> {
-    let list = traces_of(&file, traces.as_ref())?;
     let b = self::budget(budget.as_ref())?;
     let src = &file.inner;
-    let report = with_sink(py, &path, sync, |sink| {
-        ops::to_regular_stream(src, &list, fill, b, sink)
-    })?;
+    let report = run_with_traces_sink(
+        py,
+        src.layout().n_traces,
+        traces.as_ref(),
+        &path,
+        sync,
+        |list, sink| ops::to_regular_stream(src, list, fill, b, sink),
+    )?;
     Ok((report.cells, report.filled))
 }
 
@@ -333,9 +390,10 @@ fn stats<'py>(
     file: PyRef<'py, File>,
     traces: Option<PyReadonlyArray1<'py, i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let list = traces_of(&file, traces.as_ref())?;
     let src = &file.inner;
-    let s = py.detach(|| ops::stats(src, &list)).map_err(to_py)?;
+    let s = run_with_traces(py, src.layout().n_traces, traces.as_ref(), |list| {
+        ops::stats(src, list)
+    })?;
     Ok(py_dict!(
         py,
         "count" => s.count,
@@ -358,9 +416,10 @@ fn rms(
     file: PyRef<'_, File>,
     traces: Option<PyReadonlyArray1<'_, i64>>,
 ) -> PyResult<Py<PyAny>> {
-    let list = traces_of(&file, traces.as_ref())?;
     let src = &file.inner;
-    let v = py.detach(|| ops::rms(src, &list)).map_err(to_py)?;
+    let v = run_with_traces(py, src.layout().n_traces, traces.as_ref(), |list| {
+        ops::rms(src, list)
+    })?;
     Ok(v.into_pyarray(py).into_any().unbind())
 }
 
@@ -379,8 +438,14 @@ fn clip(
     budget: Option<Bound<'_, PyAny>>,
     sync: bool,
 ) -> PyResult<u64> {
-    let list = traces_of(&file, traces.as_ref())?;
     let b = self::budget(budget.as_ref())?;
     let src = &file.inner;
-    with_sink(py, &path, sync, |s| ops::clip(src, &list, lo, hi, b, s))
+    run_with_traces_sink(
+        py,
+        src.layout().n_traces,
+        traces.as_ref(),
+        &path,
+        sync,
+        |list, s| ops::clip(src, list, lo, hi, b, s),
+    )
 }

@@ -90,21 +90,22 @@ fn prefetch(py: Python<'_>, file: &File, traces: PyReadonlyArray1<'_, i64>) -> P
         return Ok(());
     }
     let n = inner.layout().n_traces;
-    let list: Vec<u64> = traces
-        .as_array()
-        .iter()
-        .map(|&t| {
-            u64::try_from(t)
-                .ok()
-                .filter(|&t| t < n)
-                .ok_or_else(|| PyValueError::new_err(format!("trace {t} is out of range 0..{n}")))
-        })
-        .collect::<PyResult<_>>()?;
+    let raw = traces.as_slice()?;
     py.detach(|| {
-        let ranges = segyrs_interop::trace_ranges(inner, list);
-        inner.reader().prefetch(&ranges)
+        let list = crate::write::validate_traces_as_u64(raw, n)
+            .map_err(crate::write::TraceRunErr::Index)?;
+        let ranges = segyrs_interop::trace_ranges(inner, list.iter().copied());
+        inner
+            .reader()
+            .prefetch(&ranges)
+            .map_err(crate::write::TraceRunErr::Core)
     })
-    .map_err(to_py)
+    .map_err(|e| match e {
+        crate::write::TraceRunErr::Index(t) => {
+            PyValueError::new_err(format!("trace {t} is out of range 0..{n}"))
+        }
+        crate::write::TraceRunErr::Core(err) => to_py(err),
+    })
 }
 
 /// Write the whole file as a Zarr v3 group at `dest`, a directory or a URL.

@@ -100,16 +100,19 @@ impl Drawer {
         .map_err(PyValueError::new_err)?;
         let (fixed, windows) =
             resolve_plane(&self.src, &fixed, &ranges).map_err(PyValueError::new_err)?;
-        let mut spec = PlaneSpec::new(fixed, width, height);
-        spec.live = live.map(|m| m.as_array().iter().copied().collect());
-        if let [x, y] = &windows[..] {
-            spec.x_range = Some(x.range.clone());
-            spec.y_range = Some(y.range.clone());
-            spec.x_step = x.step;
-            spec.y_step = y.step;
-        }
+        let live_slice = live.as_ref().map(|m| m.as_slice()).transpose()?;
         let pic = py
-            .detach(|| picture(&self.src, &spec, &style))
+            .detach(|| {
+                let mut spec = PlaneSpec::new(fixed, width, height);
+                spec.live = live_slice.map(std::sync::Arc::from);
+                if let [x, y] = &windows[..] {
+                    spec.x_range = Some(x.range.clone());
+                    spec.y_range = Some(y.range.clone());
+                    spec.x_step = x.step;
+                    spec.y_step = y.step;
+                }
+                picture(&self.src, &spec, &style)
+            })
             .map_err(draw_err)?;
         Ok((
             PyBytes::new(py, &pic.png),

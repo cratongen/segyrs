@@ -24,6 +24,14 @@ _HEADER_DTYPES = ("int8", "int16", "int32", "int64", "uint16", "uint32", "float6
 # and the integer header word stays beside it as ``<name>_raw`` (X-05).
 _SCALCO = ("cdp_x", "cdp_y", "source_x", "source_y", "group_x", "group_y")
 _SCALEL = ("group_elev", "source_elev", "source_depth", "group_datum", "source_datum")
+_SCALCO_SET = frozenset(_SCALCO)
+_SCALEL_SET = frozenset(_SCALEL)
+_RAW_SCALED_MAP = {f"{n}_raw": n for n in (*_SCALCO, *_SCALEL)}
+_FIXED_TRACE_COORDS: frozenset[str] = frozenset(
+    ("inline", "crossline", "offset", "trace_mask", *_SCALCO, *_SCALEL, *_RAW_SCALED_MAP)
+)
+_OPTIONAL_TRACE_COORDS: frozenset[str] = frozenset(("offset_raw", "delay", "timestamp"))
+_STANDARD_FIELD_MAP: dict[str, tuple[int, str]] | None = None
 
 # Rev 2 binary header: (name, offset in the 400-byte block, numpy kind).
 _BINARY_FIELDS = (
@@ -81,14 +89,41 @@ def _word(raw: bytes, off: int, kind: str, endian: str) -> Any:
     return np.frombuffer(chunk, dtype=order + kind)[0].item()
 
 
+def _scalar_plan(scalar: np.ndarray) -> tuple:
+    """Precompute a reusable SEG-Y scaling plan for a scalar column."""
+    if not scalar.size:
+        return ("empty",)
+    s0 = int(scalar.flat[0])
+    if bool(np.all(scalar == s0)):
+        return ("const", s0)
+    pos = scalar > 0
+    neg = scalar < 0
+    s_pos = scalar[pos].astype(np.float64) if pos.any() else None
+    s_neg = -scalar[neg].astype(np.float64) if neg.any() else None
+    return ("mixed", pos, neg, s_pos, s_neg)
+
+
+def _apply_scalar_plan(raw: np.ndarray, plan: tuple) -> np.ndarray:
+    out = raw.astype(np.float64)
+    kind = plan[0]
+    if kind == "const":
+        s0 = plan[1]
+        if s0 > 1:
+            out *= float(s0)
+        elif s0 < -1:
+            out /= float(-s0)
+    elif kind == "mixed":
+        _, pos, neg, s_pos, s_neg = plan
+        if s_pos is not None:
+            out[pos] *= s_pos
+        if s_neg is not None:
+            out[neg] /= s_neg
+    return out
+
+
 def _scaled(raw: np.ndarray, scalar: np.ndarray) -> np.ndarray:
     """SEG-Y scalar rule: positive multiplies, negative divides, zero means 1 (S-27, X-05)."""
-    out = raw.astype(np.float64)
-    s = scalar.astype(np.float64)
-    pos, neg = s > 0, s < 0
-    out[pos] *= s[pos]
-    out[neg] /= -s[neg]
-    return out
+    return _apply_scalar_plan(raw, _scalar_plan(scalar))
 
 
 def _exact(values: np.ndarray) -> np.ndarray:
@@ -184,17 +219,39 @@ Geometry.__init__.__doc__ = "Not public: segyrs builds a Geometry at open."
 class _Source:
     """File-level state shared by a Volume and every selection made from it."""
 
-    def __init__(self, file: _segyrs.File, fields, dead_trace, vertical: str):
+    def __init__(
+        self,
+        file: _segyrs.File,
+        fields,
+        dead_trace,
+        vertical: str,
+        *,
+        is_remote: bool = False,
+    ):
         self.file = file
         self.n = file.n_traces
         self.ns = file.n_samples
         self.fields = fields
         self.vertical = vertical
+        self.is_remote = is_remote
         g = file.geometry()
         self.geometry = Geometry(**{**g, "axes": tuple(g["axes"])})
         # An assumed grid defers the header scan to first use (and checks it then).
         self._scanned = None if g["source"] == "assumed" else file.scanned_columns()
         self.dead_trace = dead_trace
+        self._trace_mask: np.ndarray | None = None
+        if dead_trace is None:
+            pass
+        elif isinstance(dead_trace, str):
+            if dead_trace != "trace_id":
+                raise ValueError('dead_trace must be None, "trace_id", or a bool array')
+        else:
+            mask = np.asarray(dead_trace)
+            if mask.dtype != bool or mask.shape != (self.n,):
+                raise ValueError(f"dead_trace array must be bool with shape ({self.n},)")
+            live = ~mask
+            live.setflags(write=False)
+            self._trace_mask = live
         self.header_cache = _fast.HeaderCache(
             file,
             fields,
@@ -206,8 +263,11 @@ class _Source:
             },
         )
         self._trace_coords: dict[str, np.ndarray] | None = None
+        self._coord_cache: dict[str, np.ndarray | None] = {}
+        self._scal_plans: dict[str, tuple] = {}
         self._axis: np.ndarray | None = None
         self._ext_offset: np.ndarray | bool | None = False
+        self._arange: np.ndarray | None = None
 
         blocks = file.textual_header()
         self.textual_bytes = [raw for _, _, raw in blocks]
@@ -252,14 +312,64 @@ class _Source:
             if self.n:
                 raw = self.file.header_bytes(0)
                 endian = self.file.source_endian
-                lag = _word(raw, 108, "i2", endian)
+                lag = float(_word(raw, 108, "i2", endian))
                 scalar = _word(raw, 214, "i2", endian)
-                delay = float(_scaled(np.array([lag]), np.array([scalar]))[0]) * 1000.0
+                if scalar > 0:
+                    lag *= float(scalar)
+                elif scalar < 0:
+                    lag /= float(-scalar)
+                delay = lag * 1000.0
             dt = self.file.sample_interval_us
             axis = _exact(delay + np.arange(self.ns, dtype=np.float64) * dt)
             axis.setflags(write=False)
             self._axis = axis
         return self._axis
+
+    def _scal_plan(self, name: str) -> tuple:
+        plan = self._scal_plans.get(name)
+        if plan is None:
+            plan = _scalar_plan(self.header_cache.get([name])[name])
+            self._scal_plans[name] = plan
+        return plan
+
+    def trace_coord(self, name: str) -> np.ndarray | None:
+        """Compute and cache one per-trace coordinate in file order (read-only)."""
+        if self._trace_coords is not None:
+            return self._trace_coords.get(name)
+        if name in self._coord_cache:
+            return self._coord_cache[name]
+        val: np.ndarray | None
+        if name == "trace_mask":
+            val = self.trace_mask()
+        elif name in ("inline", "crossline"):
+            val = self.scanned[name]
+        elif name == "offset":
+            ext = self.extended_offset()
+            val = ext if ext is not None else self.scanned["offset"]
+        elif name == "offset_raw":
+            val = self.scanned["offset"] if self.extended_offset() is not None else None
+        elif name in _RAW_SCALED_MAP:
+            base = _RAW_SCALED_MAP[name]
+            val = self.header_cache.get([base])[base]
+        elif name in _SCALCO_SET:
+            h = self.header_cache.get([name, "scalco"])
+            val = _apply_scalar_plan(h[name], self._scal_plan("scalco"))
+        elif name in _SCALEL_SET:
+            h = self.header_cache.get([name, "scalel"])
+            val = _apply_scalar_plan(h[name], self._scal_plan("scalel"))
+        elif name == "delay":
+            h = self.header_cache.get(["delay", "time_scalar"])
+            delay = _scaled(h["delay"], h["time_scalar"]) * 1000.0
+            val = _exact(delay) if (delay.size and np.any(delay != delay[0])) else None
+        elif name == "timestamp":
+            h = self.header_cache.get(["year", "day", "hour", "minute", "second"])
+            val = self._timestamps(h)
+        else:
+            return None
+        if val is not None and val.flags.writeable:
+            val.setflags(write=False)
+        self._coord_cache[name] = val
+        return val
 
     def trace_coords(self) -> dict[str, np.ndarray]:
         """Per-trace coordinates, file order, computed once from one header scan."""
@@ -279,35 +389,47 @@ class _Source:
         if ext is not None:
             c["offset"] = ext
             c["offset_raw"] = s["offset"]
-        for names, scal in ((_SCALCO, h["scalco"]), (_SCALEL, h["scalel"])):
+        cache = self._coord_cache
+        for names, scal_name in ((_SCALCO, "scalco"), (_SCALEL, "scalel")):
+            plan = self._scal_plans.get(scal_name)
+            if plan is None:
+                plan = _scalar_plan(h[scal_name])
+                self._scal_plans[scal_name] = plan
             for name in names:
-                c[name] = _scaled(h[name], scal)
+                cached = cache.get(name)
+                c[name] = cached if cached is not None else _apply_scalar_plan(h[name], plan)
                 c[f"{name}_raw"] = h[name]
         c["trace_mask"] = self.trace_mask()
-        delay = _scaled(h["delay"], h["time_scalar"]) * 1000.0
-        if delay.size and np.any(delay != delay[0]):
-            c["delay"] = _exact(delay)
-        stamp = self._timestamps(h)
-        if stamp is not None:
-            c["timestamp"] = stamp
+        if "delay" in cache:
+            if cache["delay"] is not None:
+                c["delay"] = cache["delay"]
+        else:
+            delay = _scaled(h["delay"], h["time_scalar"]) * 1000.0
+            if delay.size and np.any(delay != delay[0]):
+                c["delay"] = _exact(delay)
+        if "timestamp" in cache:
+            if cache["timestamp"] is not None:
+                c["timestamp"] = cache["timestamp"]
+        else:
+            stamp = self._timestamps(h)
+            if stamp is not None:
+                c["timestamp"] = stamp
         for v in c.values():
-            v.setflags(write=False)
+            if v.flags.writeable:
+                v.setflags(write=False)
         self._trace_coords = c
         return c
 
     def trace_mask(self) -> np.ndarray:
-        dead = self.dead_trace
-        if dead is None:
-            return np.ones(self.n, dtype=bool)
-        if isinstance(dead, str):
-            if dead != "trace_id":
-                raise ValueError('dead_trace must be None, "trace_id", or a bool array')
-            # Trace identification code 2 is a dead trace in every revision.
-            return self.scanned["trace_id"] != 2
-        mask = np.asarray(dead)
-        if mask.dtype != bool or mask.shape != (self.n,):
-            raise ValueError(f"dead_trace array must be bool with shape ({self.n},)")
-        return ~mask
+        if self._trace_mask is None:
+            if self.dead_trace is None:
+                live = np.ones(self.n, dtype=bool)
+            else:
+                # Trace identification code 2 is a dead trace in every revision.
+                live = self.scanned["trace_id"] != 2
+            live.setflags(write=False)
+            self._trace_mask = live
+        return self._trace_mask
 
     def _has_ext1(self) -> bool:
         return self.file.revision not in ("0", "1") and self.file.extra_trace_header_blocks >= 1
@@ -324,6 +446,8 @@ class _Source:
                 col = self.file.header_columns([("offset_ext", 369, "float64")])["offset_ext"]
                 if not np.any(col != 0) or not np.all(np.isfinite(col)):
                     col = None
+                else:
+                    col.setflags(write=False)
             self._ext_offset = col
         return self._ext_offset
 
@@ -394,12 +518,67 @@ def _exact_i32(value: Any) -> int | None:
     return None
 
 
+def _is_sorted_asc(labels: np.ndarray) -> bool:
+    return labels.size <= 1 or (
+        bool(labels[0] <= labels[-1]) and bool(np.all(labels[:-1] <= labels[1:]))
+    )
+
+
+def _safe_searchsorted_key(x: Any, labels: np.ndarray) -> bool:
+    if isinstance(x, np.ndarray) and x.ndim == 0:
+        x = x.item()
+    if isinstance(x, (bool, np.bool_)):
+        return False
+    if isinstance(x, (int, np.integer)):
+        return -(1 << 62) <= int(x) <= (1 << 62)
+    if isinstance(x, (float, np.floating)):
+        fx = float(x)
+        if np.isnan(fx):
+            return False
+        return labels.dtype.itemsize <= 4 or not np.isfinite(fx) or abs(fx) < (1 << 53)
+    return False
+
+
 def _nearest_index(labels: np.ndarray, key: Any, dim: str) -> int:
     """Index of the label closest to ``key``, without int32 subtraction overflow."""
     if isinstance(key, np.ndarray) and key.ndim == 0:
         key = key.item()
     if isinstance(key, (float, np.floating)) and np.isnan(key):
         raise _fast.label_error(dim, key, labels)
+    if len(labels) == 1:
+        return 0
+    if (
+        labels.dtype.kind in "iuf"
+        and _is_sorted_asc(labels)
+        and _safe_searchsorted_key(key, labels)
+    ):
+        at = int(np.searchsorted(labels, key, side="left"))
+        if at == 0:
+            return 0
+        if at >= len(labels):
+            last = len(labels) - 1
+            if labels[last - 1] == labels[last]:
+                return int(np.searchsorted(labels, labels[last], side="left"))
+            return last
+        left, right = at - 1, at
+        if (
+            labels.dtype.kind in "iu"
+            and labels.dtype.itemsize <= 4
+            and isinstance(key, (int, np.integer))
+            and not isinstance(key, (bool, np.bool_))
+        ):
+            k = int(key)
+            dl = k - int(labels[left])
+            dr = int(labels[right]) - k
+        else:
+            fk = float(key)
+            dl = fk - float(labels[left])
+            dr = float(labels[right]) - fk
+        if dr < dl:
+            return right
+        if left > 0 and labels[left - 1] == labels[left]:
+            return int(np.searchsorted(labels, labels[left], side="left"))
+        return left
     if (
         labels.dtype.kind in "iu"
         and labels.dtype.itemsize <= 4
@@ -426,6 +605,21 @@ def _label_positions(labels: np.ndarray, key: Any, method: str | None, dim: str)
         lo, hi, step = key.start, key.stop, key.step
         if step is not None and not isinstance(step, (int, np.integer)):
             raise TypeError(f"{dim}: a label slice step is an int count of positions")
+        if step == 0:
+            raise ValueError("slice step cannot be zero")
+        if (
+            labels.dtype.kind in "iuf"
+            and _is_sorted_asc(labels)
+            and (lo is None or _safe_searchsorted_key(lo, labels))
+            and (hi is None or _safe_searchsorted_key(hi, labels))
+        ):
+            start = 0 if lo is None else int(np.searchsorted(labels, lo, side="left"))
+            stop = len(labels) if hi is None else int(np.searchsorted(labels, hi, side="right"))
+            if start >= stop:
+                return np.empty(0, dtype=np.int64)
+            if step is None or step > 0:
+                return slice(start, stop, int(step) if step is not None else 1)
+            return np.arange(start, stop, dtype=np.int64)[::step]
         if len(labels) > 1 and bool(np.all(np.diff(labels) < 0)):
             lo, hi = hi, lo
         mask = np.ones(len(labels), dtype=bool)
@@ -444,6 +638,16 @@ def _label_positions(labels: np.ndarray, key: Any, method: str | None, dim: str)
             if not len(labels):
                 raise KeyError(f"{dim} has no labels")
             return _nearest_index(labels, key, dim)
+        if (
+            len(labels)
+            and labels.dtype.kind in "iuf"
+            and _is_sorted_asc(labels)
+            and _safe_searchsorted_key(key, labels)
+        ):
+            idx = int(np.searchsorted(labels, key, side="left"))
+            if idx < len(labels) and labels[idx] == key:
+                return idx
+            raise _fast.label_error(dim, key, labels)
         hit = np.flatnonzero(labels == key)
         if not len(hit):
             raise _fast.label_error(dim, key, labels)
@@ -474,9 +678,12 @@ def _match(values: np.ndarray, key: Any, method: str | None, dim: str) -> np.nda
     if method == "nearest":
         if not len(values) or not len(keys):
             return np.zeros(len(values), dtype=bool)
-        targets = np.array(
-            [values[_nearest_index(values, k, dim)] for k in keys], dtype=values.dtype
-        )
+        if keys.dtype.kind in "iuf" and values.dtype.kind in "iuf":
+            targets = values[_fast._vector_nearest(values, keys, dim)]
+        else:
+            targets = np.array(
+                [values[_nearest_index(values, k, dim)] for k in keys], dtype=values.dtype
+            )
         return np.isin(values, targets)
     return np.isin(values, keys)
 
@@ -656,6 +863,35 @@ class Volume:
         """
         return self._src.geometry
 
+    def _index_trace_coord(self, full: np.ndarray) -> np.ndarray:
+        """Index a file-order 1D trace coordinate, using a zero-copy strided view when possible."""
+        t = self._traces
+        arange = self._src._arange
+        if t is arange:
+            return full
+        if (
+            isinstance(t, np.ndarray)
+            and arange is not None
+            and t.base is arange
+            and t.ndim > 0
+            and t.size > 0
+            and full.ndim == 1
+            and full.shape == (self._src.n,)
+            and full.flags.c_contiguous
+        ):
+            start_idx = (
+                t.__array_interface__["data"][0] - arange.__array_interface__["data"][0]
+            ) // 8
+            itemsize = full.dtype.itemsize
+            strides = tuple((s // 8) * itemsize for s in t.strides)
+            return np.lib.stride_tricks.as_strided(
+                full[start_idx : start_idx + 1],
+                shape=t.shape,
+                strides=strides,
+                writeable=False,
+            )
+        return full[t]
+
     @property
     def coords(self) -> dict[str, np.ndarray]:
         """Dim labels, the vertical axis, and per-trace coordinates shaped like the traces.
@@ -676,16 +912,37 @@ class Volume:
         >>> vol.sel(inline=2).coords["trace"]
         array([5, 6, 7, 8, 9])
         """
-        out: dict[str, np.ndarray] = {dim: self._labels[dim] for dim in self._tdims}
-        out[self._src.vertical] = self._src.axis()[self._vsel_index()]
-        out.update({name: np.asarray(v) for name, v in self._scalars.items()})
-        skip = set(self._tdims) | set(self._scalars)
-        for name, full in self._src.trace_coords().items():
-            if name not in skip:
-                out[name] = full[self._traces]
-        if "trace" not in skip:
-            out["trace"] = self._traces.copy()
-        return out
+        src = self._src
+        vertical = src.vertical
+        skip = frozenset(self._tdims) | frozenset(self._scalars)
+        always = skip | frozenset((vertical, "trace")) | _FIXED_TRACE_COORDS
+
+        def _resolve(key: str) -> np.ndarray:
+            if key in self._labels:
+                return self._labels[key]
+            if key == vertical:
+                return src.axis()[self._vsel_index()]
+            if key in self._scalars:
+                return np.asarray(self._scalars[key])
+            if key == "trace":
+                return self._traces.copy()
+            full = src.trace_coord(key)
+            if full is None:
+                raise KeyError(key)
+            return self._index_trace_coord(full)
+
+        def _resolve_all() -> dict[str, np.ndarray]:
+            out: dict[str, np.ndarray] = {dim: self._labels[dim] for dim in self._tdims}
+            out[vertical] = src.axis()[self._vsel_index()]
+            out.update({name: np.asarray(v) for name, v in self._scalars.items()})
+            for name, full in src.trace_coords().items():
+                if name not in skip:
+                    out[name] = self._index_trace_coord(full)
+            if "trace" not in skip:
+                out["trace"] = self._traces.copy()
+            return out
+
+        return _fast.LazyCoords(always, _OPTIONAL_TRACE_COORDS, _resolve, _resolve_all)
 
     @property
     def headers(self) -> dict[str, np.ndarray]:
@@ -732,11 +989,18 @@ class Volume:
         (25, np.int32(5))
         """
         cols = self.headers.copy()
-        table = np.empty(
-            len(next(iter(cols.values()), ())), dtype=[(k, v.dtype) for k, v in cols.items()]
-        )
-        for k, v in cols.items():
-            table[k] = v
+        n = len(next(iter(cols.values()), ()))
+        table = np.empty(n, dtype=[(k, v.dtype) for k, v in cols.items()])
+        if n <= 4096:
+            for k, v in cols.items():
+                table[k] = v
+        else:
+            items = list(cols.items())
+            for start in range(0, n, 4096):
+                stop = start + 4096
+                chunk = table[start:stop]
+                for k, v in items:
+                    chunk[k] = v[start:stop]
         return table
 
     def header_bytes(self, trace: int) -> bytes:
@@ -1119,25 +1383,31 @@ class Volume:
         """
         flat = _flat_traces(self)
         v = self._vsel
+        local: Any = None
         if isinstance(v, int):
             lo, hi, local = v, v + 1, 0
         elif isinstance(v, range):
             if not len(v):
-                lo, hi, local = 0, 0, slice(None)
+                lo, hi = 0, 0
             elif v.step > 0:
-                lo, hi, local = v.start, v[-1] + 1, slice(None, None, v.step)
+                lo, hi = v.start, v[-1] + 1
+                if v.step != 1:
+                    local = slice(None, None, v.step)
             else:
                 lo, hi = v[-1], v[0] + 1
                 local = np.asarray(v) - lo
         else:
             if not len(v):
-                lo, hi, local = 0, 0, slice(None)
+                lo, hi = 0, 0
             else:
                 lo, hi = int(v.min()), int(v.max()) + 1
                 local = v - lo
-        _segyrs.prefetch(self._src.file, flat)
+        if self._src.is_remote:
+            _segyrs.prefetch(self._src.file, flat)
         block = self._src.file.read(flat, lo, hi)
-        return block[:, local].reshape(self.shape)
+        if local is not None:
+            block = block[:, local]
+        return block.reshape(self.shape)
 
     @property
     def traces_read(self) -> int:
@@ -1760,7 +2030,10 @@ class Volume:
 
 
 def _flat_traces(vol: Volume) -> np.ndarray:
-    return np.ascontiguousarray(vol._traces.reshape(-1), dtype=np.int64)
+    t = vol._traces
+    if isinstance(t, np.ndarray) and t.dtype == np.int64 and t.flags.c_contiguous:
+        return t.ravel()
+    return np.ascontiguousarray(t.reshape(-1), dtype=np.int64)
 
 
 def _file_order(vol: Volume) -> np.ndarray:
@@ -1773,7 +2046,10 @@ def _file_order(vol: Volume) -> np.ndarray:
     traces = vol._traces
     if traces.ndim > 1 and all(d in axes for d in vol._tdims):
         order = sorted(range(traces.ndim), key=lambda i: axes.index(vol._tdims[i]))
-        traces = traces.transpose(order)
+        if order != list(range(traces.ndim)):
+            traces = traces.transpose(order)
+    if isinstance(traces, np.ndarray) and traces.dtype == np.int64 and traces.flags.c_contiguous:
+        return traces.ravel()
     return np.ascontiguousarray(traces.reshape(-1), dtype=np.int64)
 
 
@@ -1819,7 +2095,12 @@ def _compose(vsel: Any, key: Any) -> Any:
 def _standard_fields(
     inline_byte: int = 189, crossline_byte: int = 193, offset_byte: int = 37
 ) -> dict[str, tuple[int, str]]:
-    fields = {name: (byte, dtype) for name, byte, dtype in _segyrs.File.standard_fields()}
+    global _STANDARD_FIELD_MAP
+    if _STANDARD_FIELD_MAP is None:
+        _STANDARD_FIELD_MAP = {
+            name: (byte, dtype) for name, byte, dtype in _segyrs.File.standard_fields()
+        }
+    fields = dict(_STANDARD_FIELD_MAP)
     fields["inline"] = (inline_byte, "int32")
     fields["crossline"] = (crossline_byte, "int32")
     fields["offset"] = (offset_byte, "int32")
@@ -1965,8 +2246,10 @@ def open(
         raise TypeError("depth must be a bool")
     if index_cache is not None and _interop.is_url(path):
         raise ValueError("index_cache applies to local paths only")
+    loc = _interop.location(path)
+    is_remote = _interop.is_url(loc)
     file = _segyrs.File(
-        _interop.location(path),
+        loc,
         storage_options=_interop.normalize_options(storage_options),
         sample_format=sample_format,
         endian=endian,
@@ -1978,7 +2261,7 @@ def open(
         index_cache=None if index_cache is None else os.fspath(index_cache),
     )
     fields = _header_fields(file, header_map, inline_byte, crossline_byte, offset_byte)
-    src = _Source(file, fields, dead_trace, "depth" if depth else "time")
+    src = _Source(file, fields, dead_trace, "depth" if depth else "time", is_remote=is_remote)
     src.view_args = {
         "sample_format": sample_format,
         "endian": endian,
@@ -1988,20 +2271,23 @@ def open(
         "offset_byte": offset_byte,
         "scan": scan,
     }
-    src.trace_mask()  # validate dead_trace now, not at the first coords access
     g, n = src.geometry, src.n
+    arange = np.arange(n, dtype=np.int64)
+    arange.setflags(write=False)
+    src._arange = arange
     if g.is_grid:
         line_labels = _axis_labels(g)
         tdims = ("inline", "crossline", "offset") if "offset" in g.axes else ("inline", "crossline")
-        traces = np.arange(n, dtype=np.int64).reshape([len(line_labels[a]) for a in g.axes])
+        traces = arange.reshape([len(line_labels[a]) for a in g.axes])
         traces = traces.transpose([g.axes.index(d) for d in tdims])
         labels = {d: line_labels[d] for d in tdims}
         if "offset" in tdims and (ext := src.extended_offset()) is not None:
             labels["offset"] = ext[traces[(0,) * (len(tdims) - 1)]]
     else:
         tdims = ("trace",)
-        traces = np.arange(n, dtype=np.int64)
+        traces = arange
         labels = {"trace": traces}
     for v in labels.values():
-        v.setflags(write=False)
+        if v.flags.writeable:
+            v.setflags(write=False)
     return Volume._make(src, tdims, traces, labels, range(src.ns), {}, dict(src.attrs), True)

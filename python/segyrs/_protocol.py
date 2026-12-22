@@ -65,7 +65,7 @@ def produce(vol: Any, budget: int | float | None) -> dict:
     _monotonic(samples, "samples", increasing=True)
     _segyrs.check_budget(vol.nbytes, budget)
     data = _readonly(vol.numpy())
-    mask = _readonly(_indexed(vol._src.trace_coords()["trace_mask"], vol._traces), np.bool_)
+    mask = _readonly(_indexed(vol._src.trace_mask(), vol._traces), np.bool_)
     _no_live_inf(data, mask)
     out: dict[str, Any] = {
         "protocol": 1,
@@ -309,10 +309,9 @@ def _domain(domain: Any, unit: Any) -> None:
 
 
 def _cdp(vol: Any, layout: str | None) -> tuple[np.ndarray, np.ndarray]:
-    coords = vol._src.trace_coords()
     pair = []
     for key in ("cdp_x", "cdp_y"):
-        vals = _indexed(coords[key], vol._traces)
+        vals = _indexed(vol._src.trace_coord(key), vol._traces)
         if layout == "grid":
             vals = _bin_coord(vals, key)
         pair.append(_readonly(vals, np.float64))
@@ -334,16 +333,15 @@ def _cdp_mask(mask: np.ndarray, layout: str | None) -> np.ndarray:
 
 
 def _per_trace(vol: Any, name: str, dtype: Any = np.int64) -> np.ndarray | None:
-    coords = vol._src.trace_coords()
-    if name not in coords:
+    col = vol._src.trace_coord(name)
+    if col is None:
         return None
-    return _readonly(_indexed(coords[name], vol._traces).reshape(-1), dtype)
+    return _readonly(_indexed(col, vol._traces).reshape(-1), dtype)
 
 
 def _xyz(vol: Any, xname: str, yname: str, zname: str) -> np.ndarray:
-    coords = vol._src.trace_coords()
     cols = [
-        _readonly(_indexed(coords[n], vol._traces).reshape(-1), np.float64)
+        _readonly(_indexed(vol._src.trace_coord(n), vol._traces).reshape(-1), np.float64)
         for n in (xname, yname, zname)
     ]
     return _readonly(np.column_stack(cols))
@@ -510,7 +508,10 @@ def _no_live_inf(data: np.ndarray, mask: np.ndarray) -> None:
     live = np.reshape(mask, (-1,))
     for start in range(0, live.size, 4096):
         chosen = live[start : start + 4096]
-        if chosen.any() and np.isinf(rows[start : start + 4096][chosen]).any():
+        if chosen.all():
+            if np.isinf(rows[start : start + 4096]).any():
+                raise _segyrs.SegyrsValueError("data: a live trace contains infinity")
+        elif chosen.any() and np.isinf(rows[start : start + 4096][chosen]).any():
             raise _segyrs.SegyrsValueError("data: a live trace contains infinity")
 
 
@@ -526,15 +527,21 @@ def _fit_i16(delay_ms: float, t0_us: int) -> tuple[int, int]:
 
 
 def _scalar_for(named: list[tuple[str, np.ndarray]]) -> int:
+    flats = []
+    for _, values in named:
+        flat = np.asarray(values, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(flat)):
+            names = ", ".join(name for name, _ in named)
+            raise _segyrs.SegyrsValueError(f"{named[0][0]}: {names} do not fit one SEG-Y scalar")
+        flats.append(flat)
     for scalar in _SCALARS:
-        if all(_exact_raw(values, scalar) for _, values in named):
+        if all(_exact_raw(flat, scalar) for flat in flats):
             return scalar
     names = ", ".join(name for name, _ in named)
     raise _segyrs.SegyrsValueError(f"{named[0][0]}: {names} do not fit one SEG-Y scalar")
 
 
-def _exact_raw(values: np.ndarray, scalar: int) -> bool:
-    flat = np.asarray(values, dtype=np.float64).reshape(-1)
+def _exact_raw_chunk(flat: np.ndarray, scalar: int) -> bool:
     raw = flat * (-scalar) if scalar < 0 else flat / scalar
     whole = np.rint(raw)
     tol = np.maximum(1e-6, np.abs(raw) * (4.0 * np.finfo(np.float64).eps))
@@ -543,3 +550,12 @@ def _exact_raw(values: np.ndarray, scalar: int) -> bool:
         and np.all(np.abs(raw - whole) <= tol)
         and np.all((whole >= -_I32 - 1) & (whole <= _I32))
     )
+
+
+def _exact_raw(values: np.ndarray, scalar: int) -> bool:
+    flat = np.asarray(values, dtype=np.float64).reshape(-1)
+    if flat.size > 256:
+        if not _exact_raw_chunk(flat[:256], scalar):
+            return False
+        return _exact_raw_chunk(flat[256:], scalar)
+    return _exact_raw_chunk(flat, scalar)
