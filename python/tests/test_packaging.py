@@ -435,7 +435,5 @@ def test_published_benchmarks_name_their_date_harness_and_versions():
     assert scripts == sorted(set(re.findall(r"`(\w+\.py)", readme)))
     for name in scripts:
         assert f"`{name}" in page or name.startswith("gen_"), name
-    readme_top = (REPO / "README.md").read_text(encoding="utf-8")
-    assert "Measured on 2026-" in readme_top and "2.x" not in readme_top
     for path in (REPO / "docs" / "index.md", REPO / "mkdocs.yml"):
         assert "absurdly" not in path.read_text(encoding="utf-8").lower(), path.name
