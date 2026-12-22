@@ -1018,6 +1018,7 @@ impl Samples {
         as_f64 => F64(f64),
     );
 
+    #[allow(dead_code)]
     pub(crate) fn extend(&mut self, other: Self) {
         macro_rules! ext {
             ($($var:ident),*) => {
@@ -1030,6 +1031,7 @@ impl Samples {
         ext!(I8, U8, I16, U16, I32, U32, I64, U64, F32, F64);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn reserve_exact(&mut self, additional: usize) {
         samples_map!(self, v => v.reserve_exact(additional));
     }

@@ -186,6 +186,7 @@ impl ColumnValues {
         col_len!(I8, I16, I32, I64, U16, U32, F64)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn f64_at(&self, i: usize) -> f64 {
         match self {
             Self::I8(v) => f64::from(v[i]),
@@ -199,6 +200,7 @@ impl ColumnValues {
     }
 
     /// Order-preserving u64 key: comparing keys compares the values.
+    #[allow(dead_code)]
     pub(crate) fn key_at(&self, i: usize) -> u64 {
         const SIGN: u64 = 1 << 63;
         match self {

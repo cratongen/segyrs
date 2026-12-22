@@ -34,16 +34,33 @@ use rayon::prelude::*;
 use crate::endian::{self, Endian};
 use crate::error::{Error, Result};
 use crate::file::{File, ReadAt};
-use crate::sample::{self, SampleFormat, Samples};
+use crate::header::{ColumnValues, HeaderDtype, HeaderField};
+use crate::sample::{self, Gain, SampleFormat, SamplesMut};
+
+/// Cap on per-buffer streaming chunk size (16 MiB), keeping double-buffered
+/// working sets L3/page-cache friendly even when the RAM budget is gigabytes.
+pub(crate) const MAX_STREAM_CHUNK: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidInput, msg.into()))
 }
 
+pub(crate) fn eof_err() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "read past end of file",
+    ))
+}
+
 /// Refuse a trace list that reaches past the file before any byte is written.
 pub(crate) fn check_traces<R: ReadAt>(file: &File<R>, traces: &[u64]) -> Result<()> {
     let n = file.layout().n_traces;
-    match traces.par_iter().find_first(|&&t| t >= n) {
+    let bad = if traces.len() < 8192 {
+        traces.iter().copied().find(|&t| t >= n)
+    } else {
+        traces.par_iter().copied().find_first(|&t| t >= n)
+    };
+    match bad {
         Some(t) => Err(invalid(format!("trace {t} is outside 0..{n}"))),
         None => file.verify_traces(traces),
     }
@@ -54,75 +71,219 @@ pub(crate) fn odd_pairwise<R: ReadAt>(file: &File<R>) -> bool {
     file.endian() == Endian::Pair && file.format().width() % 2 == 1
 }
 
-/// Read `count` samples of one trace from sample `start`.
+/// Borrow `count` samples of one trace starting at `start`.
 ///
-/// Returns the byte order the bytes are in. A pairwise file with an odd sample
-/// width is read on trace-sample-relative even bounds and returned big-endian,
-/// because its byte pairs straddle sample boundaries.
-pub(crate) fn read_window<R: ReadAt>(
-    file: &File<R>,
+/// Zero-copy when the reader exposes its byte slice (`as_bytes() == Some(..)`)
+/// and the format is not odd-width pairwise. Otherwise reuses `scratch` without
+/// per-trace heap allocation.
+pub(crate) fn borrow_window<'a, R: ReadAt>(
+    file: &'a File<R>,
     trace: u64,
     start: usize,
     count: usize,
-    buf: &mut Vec<u8>,
-) -> Result<Endian> {
+    scratch: &'a mut Vec<u8>,
+) -> Result<(&'a [u8], Endian)> {
     let layout = file.layout();
     let bpw = file.format().width();
+    let len = count * bpw;
+    let odd_pair = odd_pairwise(file);
+    if len == 0 {
+        return Ok((&[], if odd_pair { Endian::Big } else { file.endian() }));
+    }
     let sample_off = layout.trace_offset(trace) + layout.header_len() as u64;
     let rel_lo = start * bpw;
-    let len = count * bpw;
-    if !odd_pairwise(file) {
-        buf.resize(len, 0);
-        if len > 0 {
-            file.reader().read_at(sample_off + rel_lo as u64, buf)?;
+    if !odd_pair {
+        let off = sample_off + rel_lo as u64;
+        if let Some(all) = file.reader().as_bytes() {
+            let lo = usize::try_from(off).map_err(|_| invalid("offset does not fit"))?;
+            let hi = lo
+                .checked_add(len)
+                .ok_or_else(|| invalid("read range overflows"))?;
+            let slice = all.get(lo..hi).ok_or_else(eof_err)?;
+            return Ok((slice, file.endian()));
         }
-        return Ok(file.endian());
-    }
-    if len == 0 {
-        buf.clear();
-        return Ok(Endian::Big);
+        scratch.resize(len, 0);
+        file.reader().read_at(off, scratch)?;
+        return Ok((scratch.as_slice(), file.endian()));
     }
     let trace_bytes = layout.n_samples as usize * bpw;
     let rel_hi = rel_lo + len;
     let even_lo = rel_lo & !1;
     let even_hi = rel_hi.saturating_add(rel_hi & 1).min(trace_bytes);
-    let mut wide = vec![0u8; even_hi - even_lo];
-    file.reader()
-        .read_at(sample_off + even_lo as u64, &mut wide)?;
-    endian::pair_swap(&mut wide);
+    let wide_len = even_hi - even_lo;
+    scratch.resize(wide_len, 0);
+    let off = sample_off + even_lo as u64;
+    if let Some(all) = file.reader().as_bytes() {
+        let lo = usize::try_from(off).map_err(|_| invalid("offset does not fit"))?;
+        let hi = lo
+            .checked_add(wide_len)
+            .ok_or_else(|| invalid("read range overflows"))?;
+        let slice = all.get(lo..hi).ok_or_else(eof_err)?;
+        scratch.copy_from_slice(slice);
+    } else {
+        file.reader().read_at(off, scratch)?;
+    }
+    endian::pair_swap(scratch);
     let skip = rel_lo - even_lo;
-    buf.clear();
-    buf.extend_from_slice(&wide[skip..skip + len]);
-    Ok(Endian::Big)
+    Ok((&scratch[skip..skip + len], Endian::Big))
 }
 
-/// Decode a buffer of whole samples on every core.
-pub(crate) fn par_decode(
+/// Decode a buffer of whole samples directly into pre-allocated `dst` across
+/// all cores, without intermediate `Vec<Samples>` allocations.
+#[allow(dead_code)]
+pub(crate) fn par_decode_into(
     raw: &[u8],
     format: SampleFormat,
     endian: Endian,
-    gain: Option<crate::sample::Gain>,
-) -> Samples {
+    gain: Option<Gain>,
+    dst: SamplesMut<'_>,
+) {
     let width = format.width();
     let n = raw.len() / width;
+    if n == 0 {
+        return;
+    }
     let per = (n / (rayon::current_num_threads() * 4)).max(4096);
     let per = per + per % 2;
-    let parts: Vec<Samples> = raw[..n * width]
-        .par_chunks(per * width)
-        .map(|chunk| {
-            let k = chunk.len() / width;
-            let mut out = sample::empty_samples(format, k);
-            if k > 0 {
-                sample::decode_trace(chunk, format, endian, gain, 0, k, &mut out);
+    let raw = &raw[..n * width];
+    let odd_pair = endian == Endian::Pair && width % 2 == 1;
+    macro_rules! run {
+        ($v:expr, $var:ident) => {{
+            let v = &mut $v[..n];
+            if n <= per || odd_pair {
+                sample::decode_into(raw, format, endian, gain, SamplesMut::$var(v));
+            } else {
+                raw.par_chunks(per * width)
+                    .zip(v.par_chunks_mut(per))
+                    .for_each(|(src, out)| {
+                        sample::decode_into(src, format, endian, gain, SamplesMut::$var(out));
+                    });
             }
-            out
-        })
-        .collect();
-    let mut acc = sample::empty_samples(format, 0);
-    for part in parts {
-        acc.extend(part);
+        }};
     }
-    acc
+    match dst {
+        SamplesMut::I8(v) => run!(v, I8),
+        SamplesMut::U8(v) => run!(v, U8),
+        SamplesMut::I16(v) => run!(v, I16),
+        SamplesMut::U16(v) => run!(v, U16),
+        SamplesMut::I32(v) => run!(v, I32),
+        SamplesMut::U32(v) => run!(v, U32),
+        SamplesMut::I64(v) => run!(v, I64),
+        SamplesMut::U64(v) => run!(v, U64),
+        SamplesMut::F32(v) => run!(v, F32),
+        SamplesMut::F64(v) => run!(v, F64),
+    }
+}
+
+/// Borrowed typed slice of a trace-header column.
+#[derive(Clone, Copy)]
+pub(crate) enum ColSlice<'a> {
+    I8(&'a [i8]),
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> ColSlice<'a> {
+    pub(crate) fn from_values(v: &'a ColumnValues) -> Self {
+        match v {
+            ColumnValues::I8(s) => Self::I8(s),
+            ColumnValues::I16(s) => Self::I16(s),
+            ColumnValues::I32(s) => Self::I32(s),
+            ColumnValues::I64(s) => Self::I64(s),
+            ColumnValues::U16(s) => Self::U16(s),
+            ColumnValues::U32(s) => Self::U32(s),
+            ColumnValues::F64(s) => Self::F64(s),
+        }
+    }
+
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::I8(s) => s.len(),
+            Self::I16(s) => s.len(),
+            Self::I32(s) => s.len(),
+            Self::I64(s) => s.len(),
+            Self::U16(s) => s.len(),
+            Self::U32(s) => s.len(),
+            Self::F64(s) => s.len(),
+        }
+    }
+
+    /// Order-preserving u64 key for sorting.
+    #[inline]
+    pub(crate) fn key_at(self, i: usize) -> u64 {
+        const SIGN: u64 = 1 << 63;
+        match self {
+            Self::I8(v) => (i64::from(v[i]) as u64) ^ SIGN,
+            Self::I16(v) => (i64::from(v[i]) as u64) ^ SIGN,
+            Self::I32(v) => (i64::from(v[i]) as u64) ^ SIGN,
+            Self::I64(v) => (v[i] as u64) ^ SIGN,
+            Self::U16(v) => u64::from(v[i]),
+            Self::U32(v) => u64::from(v[i]),
+            Self::F64(v) => {
+                let bits = v[i].to_bits();
+                if bits & SIGN != 0 {
+                    !bits
+                } else {
+                    bits | SIGN
+                }
+            }
+        }
+    }
+}
+
+/// Borrow a column directly from `file`'s already-scanned `TraceCols` when
+/// geometry is verified (not unverified `Assumed`) and `field` matches both
+/// exact byte offset and `HeaderDtype`.
+///
+/// Callers must call `file.verify_geometry()?` first so assumed files are
+/// verified and their `TraceCols` populated once.
+pub(crate) fn cached_column_values<'a, R: ReadAt>(
+    file: &'a File<R>,
+    field: &HeaderField,
+) -> Option<ColSlice<'a>> {
+    let hl = file.layout().header_len();
+    let width = field.dtype.width();
+    if field.byte == 0 || usize::from(field.byte - 1) + width > hl {
+        return None;
+    }
+    if file.geometry_assumed() {
+        return None;
+    }
+    let g = file.geometry();
+    let b = field.byte;
+    match field.dtype {
+        HeaderDtype::I32 => {
+            if b == g.inline_byte {
+                Some(ColSlice::I32(file.inline()))
+            } else if b == g.crossline_byte {
+                Some(ColSlice::I32(file.crossline()))
+            } else if b == g.offset_byte {
+                Some(ColSlice::I32(file.offset()))
+            } else if hl >= 240 {
+                match b {
+                    73 => Some(ColSlice::I32(file.source_x())),
+                    77 => Some(ColSlice::I32(file.source_y())),
+                    81 => Some(ColSlice::I32(file.group_x())),
+                    85 => Some(ColSlice::I32(file.group_y())),
+                    181 => Some(ColSlice::I32(file.cdp_x())),
+                    185 => Some(ColSlice::I32(file.cdp_y())),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        HeaderDtype::I16 if hl >= 240 => match b {
+            29 => Some(ColSlice::I16(file.trace_id())),
+            71 => Some(ColSlice::I16(file.scalco())),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Rounding direction when a value is stored in a sample format.
@@ -234,6 +395,13 @@ pub(crate) fn f32_toward(value: f64, round: Round) -> f32 {
     }
 }
 
+/// Traces per streaming buffer: capped at `MAX_STREAM_CHUNK` (16 MiB) and
+/// `budget / 2`, always at least 1 trace.
+pub(crate) fn stream_chunk_traces(budget: Budget, out_len: usize) -> usize {
+    let chunk_bytes = (budget.get() / 2).min(MAX_STREAM_CHUNK);
+    (chunk_bytes / out_len.max(1) as u64).max(1) as usize
+}
+
 /// Double-buffered chunk driver: fills each chunk of up to `chunk` traces with
 /// `fill_chunk` while writing the previous chunk to `sink` in parallel.
 pub(crate) fn stream_chunks<S, F>(
@@ -253,10 +421,13 @@ where
     }
     let per = chunk.clamp(1, n);
     let mut cur = vec![0u8; per * out_len];
-    let mut next = vec![0u8; per * out_len];
     let mut start = 0usize;
     let mut len = per;
     fill_chunk(0, &mut cur[..len * out_len])?;
+    if len >= n {
+        return sink.write_block(&cur[..len * out_len], out_len, header_len);
+    }
+    let mut next = vec![0u8; per.min(n - len) * out_len];
     loop {
         let next_start = start + len;
         if next_start >= n {
@@ -293,13 +464,23 @@ where
     S: TraceSink + Send,
     F: Fn(usize, &mut [u8]) -> Result<()> + Sync,
 {
-    let per = ((budget.get() / 2) / out_len.max(1) as u64).max(1) as usize;
+    let per = stream_chunk_traces(budget, out_len);
+    let min_len = (65_536 / out_len.max(1)).max(1);
     stream_chunks(n, per, out_len, header_len, sink, |first, buf| {
-        buf.par_chunks_mut(out_len)
-            .enumerate()
-            .map(|(i, out)| fill(first + i, out))
-            .find_first(Result::is_err)
-            .unwrap_or(Ok(()))
+        let count = buf.len() / out_len;
+        if count <= min_len {
+            for (i, out) in buf.chunks_exact_mut(out_len).enumerate() {
+                fill(first + i, out)?;
+            }
+            Ok(())
+        } else {
+            buf.par_chunks_mut(out_len)
+                .with_min_len(min_len)
+                .enumerate()
+                .map(|(i, out)| fill(first + i, out))
+                .find_first(Result::is_err)
+                .unwrap_or(Ok(()))
+        }
     })
 }
 

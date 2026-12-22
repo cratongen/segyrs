@@ -8,10 +8,13 @@ use rayon::prelude::*;
 
 use crate::error::Result;
 use crate::file::{File, ReadAt};
-use crate::header::HeaderColumns;
+use crate::header::{HeaderField, HeaderSpec};
 use crate::ops::budget::over_budget;
 use crate::ops::filter::spec_for;
-use crate::ops::{invalid, stream, stream_chunks, Budget, OutputSpec, TraceSink};
+use crate::ops::{
+    cached_column_values, eof_err, invalid, stream, stream_chunk_traces, stream_chunks, Budget,
+    ColSlice, OutputSpec, TraceSink,
+};
 
 /// One sort key: a header field name and its direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,19 +92,281 @@ pub struct SortReport {
     pub spilled_bytes: u64,
 }
 
+#[derive(Clone, Copy)]
+struct SendMutPtr<T>(*mut T);
+
+// SAFETY: Callers guarantee each parallel task writes strictly disjoint indices.
+unsafe impl<T: Send> Send for SendMutPtr<T> {}
+// SAFETY: Callers guarantee each parallel task writes strictly disjoint indices.
+unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+
+#[inline]
+fn col_bits(col: ColSlice<'_>) -> u32 {
+    match col {
+        ColSlice::I8(_) => 8,
+        ColSlice::I16(_) | ColSlice::U16(_) => 16,
+        ColSlice::I32(_) | ColSlice::U32(_) => 32,
+        ColSlice::I64(_) | ColSlice::F64(_) => 64,
+    }
+}
+
+#[inline]
+fn packed_key_at(col: ColSlice<'_>, i: usize, descending: bool) -> u64 {
+    const SIGN64: u64 = 1 << 63;
+    let (v, mask) = match col {
+        ColSlice::I8(s) => (u64::from((s[i] as u8) ^ 0x80), 0xff),
+        ColSlice::I16(s) => (u64::from((s[i] as u16) ^ 0x8000), 0xffff),
+        ColSlice::U16(s) => (u64::from(s[i]), 0xffff),
+        ColSlice::I32(s) => (u64::from((s[i] as u32) ^ 0x8000_0000), 0xffff_ffff),
+        ColSlice::U32(s) => (u64::from(s[i]), 0xffff_ffff),
+        ColSlice::I64(s) => ((s[i] as u64) ^ SIGN64, u64::MAX),
+        ColSlice::F64(s) => {
+            let bits = s[i].to_bits();
+            let k = if bits & SIGN64 != 0 {
+                !bits
+            } else {
+                bits | SIGN64
+            };
+            (k, u64::MAX)
+        }
+    };
+    if descending {
+        v ^ mask
+    } else {
+        v
+    }
+}
+
+/// Stable parallel 8-bit LSD radix pass over `src` into `dst`.
+fn radix_pass<T: Copy + Send + Sync>(
+    src: &[T],
+    dst: &mut [T],
+    byte_of: impl Fn(T) -> usize + Sync,
+) {
+    let n = src.len();
+    debug_assert_eq!(n, dst.len());
+    let threads = rayon::current_num_threads().max(1);
+    let chunk_size = (n / (threads * 4)).max(4096);
+    let mut hists: Vec<[usize; 256]> = src
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let mut h = [0usize; 256];
+            for &item in chunk {
+                h[byte_of(item)] += 1;
+            }
+            h
+        })
+        .collect();
+    let mut offset = 0usize;
+    for b in 0..256 {
+        for h in &mut hists {
+            let c = h[b];
+            h[b] = offset;
+            offset += c;
+        }
+    }
+    debug_assert_eq!(offset, n);
+    let dst_ptr = SendMutPtr(dst.as_mut_ptr());
+    src.par_chunks(chunk_size)
+        .zip(hists.into_par_iter())
+        .for_each(|(chunk, mut offsets)| {
+            let base = dst_ptr;
+            for &item in chunk {
+                let b = byte_of(item);
+                let pos = offsets[b];
+                offsets[b] = pos + 1;
+                // SAFETY: Prefix sums partition `0..n` into strictly disjoint
+                // per-chunk bucket ranges; `pos < n == dst.len()`.
+                unsafe {
+                    base.0.add(pos).write(item);
+                }
+            }
+        });
+}
+
+fn sort_packed_u64(n: usize, key_cols: &[(ColSlice<'_>, bool)], shifts: &[u32]) -> Vec<u64> {
+    let pack = |i: usize| -> u64 {
+        let mut acc = 0u64;
+        for (&(col, desc), &shift) in key_cols.iter().zip(shifts) {
+            acc |= packed_key_at(col, i, desc) << shift;
+        }
+        acc
+    };
+    let mut src: Vec<(u64, u32)> = if n < 16_384 {
+        (0..n).map(|i| (pack(i), i as u32)).collect()
+    } else {
+        (0..n)
+            .into_par_iter()
+            .map(|i| (pack(i), i as u32))
+            .collect()
+    };
+    if n < 4096 {
+        src.sort_unstable();
+        return src.into_iter().map(|(_, idx)| u64::from(idx)).collect();
+    }
+    let first_key = src[0].0;
+    let diff = src
+        .par_chunks(16_384)
+        .map(|chunk| {
+            let mut d = 0u64;
+            for &(k, _) in chunk {
+                d |= k ^ first_key;
+            }
+            d
+        })
+        .reduce(|| 0u64, |a, b| a | b);
+    if diff != 0 {
+        let mut dst = vec![(0u64, 0u32); n];
+        for shift in [0u32, 8, 16, 24, 32, 40, 48, 56] {
+            if ((diff >> shift) & 0xff) == 0 {
+                continue;
+            }
+            radix_pass(&src, &mut dst, |item| ((item.0 >> shift) & 0xff) as usize);
+            std::mem::swap(&mut src, &mut dst);
+        }
+    }
+    src.into_par_iter().map(|(_, idx)| u64::from(idx)).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Key128 {
+    hi: u64,
+    lo: u64,
+    idx: u32,
+}
+
+fn sort_packed_u128(n: usize, key_cols: &[(ColSlice<'_>, bool)], shifts: &[u32]) -> Vec<u64> {
+    let pack = |i: usize| -> Key128 {
+        let mut acc = 0u128;
+        for (&(col, desc), &shift) in key_cols.iter().zip(shifts) {
+            acc |= u128::from(packed_key_at(col, i, desc)) << shift;
+        }
+        Key128 {
+            hi: (acc >> 64) as u64,
+            lo: acc as u64,
+            idx: i as u32,
+        }
+    };
+    let mut src: Vec<Key128> = if n < 16_384 {
+        (0..n).map(pack).collect()
+    } else {
+        (0..n).into_par_iter().map(pack).collect()
+    };
+    if n < 4096 {
+        src.sort_unstable();
+        return src.into_iter().map(|k| u64::from(k.idx)).collect();
+    }
+    let (hi0, lo0) = (src[0].hi, src[0].lo);
+    let (diff_hi, diff_lo) = src
+        .par_chunks(16_384)
+        .map(|chunk| {
+            let (mut dh, mut dl) = (0u64, 0u64);
+            for &k in chunk {
+                dh |= k.hi ^ hi0;
+                dl |= k.lo ^ lo0;
+            }
+            (dh, dl)
+        })
+        .reduce(|| (0u64, 0u64), |a, b| (a.0 | b.0, a.1 | b.1));
+    if (diff_hi | diff_lo) != 0 {
+        let mut dst = vec![
+            Key128 {
+                hi: 0,
+                lo: 0,
+                idx: 0,
+            };
+            n
+        ];
+        for shift in [0u32, 8, 16, 24, 32, 40, 48, 56] {
+            if ((diff_lo >> shift) & 0xff) != 0 {
+                radix_pass(&src, &mut dst, |item| ((item.lo >> shift) & 0xff) as usize);
+                std::mem::swap(&mut src, &mut dst);
+            }
+        }
+        for shift in [0u32, 8, 16, 24, 32, 40, 48, 56] {
+            if ((diff_hi >> shift) & 0xff) != 0 {
+                radix_pass(&src, &mut dst, |item| ((item.hi >> shift) & 0xff) as usize);
+                std::mem::swap(&mut src, &mut dst);
+            }
+        }
+    }
+    src.into_par_iter().map(|k| u64::from(k.idx)).collect()
+}
+
 /// Input trace numbers in output order: by `keys`, ties by input position.
 pub fn sort_order<R: ReadAt>(file: &File<R>, keys: &[SortKey]) -> Result<Vec<u64>> {
     if keys.is_empty() {
         return Err(invalid("resort needs at least one key"));
     }
+    file.verify_geometry()?;
     let n = file.layout().n_traces as usize;
-    let k = keys.len();
     let spec = spec_for(file, keys.iter().map(|key| key.field.as_str()))?;
-    let cols: HeaderColumns = file.par_header_columns(&spec)?;
+    let header_len = file.layout().header_len() as u64;
+    for field in &spec.fields {
+        let width = field.dtype.width() as u64;
+        if field.byte == 0 || u64::from(field.byte - 1) + width > header_len {
+            return Err(invalid(format!(
+                "header field byte {} width {} is outside the trace header",
+                field.byte, width
+            )));
+        }
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if n == 1 {
+        return Ok(vec![0]);
+    }
+    let mut missing: Vec<HeaderField> = Vec::new();
+    for field in &spec.fields {
+        if cached_column_values(file, field).is_none() {
+            missing.push(field.clone());
+        }
+    }
+    let scanned = if missing.is_empty() {
+        None
+    } else {
+        Some(file.par_header_columns(&HeaderSpec { fields: missing })?)
+    };
+    let mut key_cols: Vec<(ColSlice<'_>, bool)> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let field = spec
+            .fields
+            .iter()
+            .find(|f| f.name.as_deref() == Some(key.field.as_str()))
+            .expect("field present in spec");
+        let slice = if let Some(cached) = cached_column_values(file, field) {
+            cached
+        } else {
+            ColSlice::from_values(scanned.as_ref().unwrap().column(&key.field)?)
+        };
+        key_cols.push((slice, key.descending));
+    }
+
+    let total_bits: u32 = key_cols.iter().map(|&(c, _)| col_bits(c)).sum();
+    if n <= u32::MAX as usize && total_bits <= 64 {
+        let mut shifts = Vec::with_capacity(key_cols.len());
+        let mut rem = total_bits;
+        for &(c, _) in &key_cols {
+            rem -= col_bits(c);
+            shifts.push(rem);
+        }
+        return Ok(sort_packed_u64(n, &key_cols, &shifts));
+    }
+    if n <= u32::MAX as usize && total_bits <= 128 {
+        let mut shifts = Vec::with_capacity(key_cols.len());
+        let mut rem = total_bits;
+        for &(c, _) in &key_cols {
+            rem -= col_bits(c);
+            shifts.push(rem);
+        }
+        return Ok(sort_packed_u128(n, &key_cols, &shifts));
+    }
+
+    let k = keys.len();
     let mut table = vec![0u64; n * k];
-    for (j, key) in keys.iter().enumerate() {
-        let col = cols.column(&key.field)?;
-        let flip = if key.descending { u64::MAX } else { 0 };
+    for (j, &(col, desc)) in key_cols.iter().enumerate() {
+        let flip = if desc { u64::MAX } else { 0 };
         table
             .par_chunks_mut(k)
             .enumerate()
@@ -147,7 +412,11 @@ pub fn resort<R: ReadAt, S: TraceSink + Send>(
     }
     let stride = spec.trace_len();
     let hl = spec.trace_header_len;
-    let already_sorted = order.par_iter().enumerate().all(|(i, &t)| i as u64 == t);
+    let already_sorted = if n < 16_384 {
+        order.iter().enumerate().all(|(i, &t)| i as u64 == t)
+    } else {
+        order.par_iter().enumerate().all(|(i, &t)| i as u64 == t)
+    };
     let data_bytes = n as u128 * stride as u128;
     let fits = 2 * data_bytes <= u128::from(data_budget);
     let strategy = match opts.strategy {
@@ -170,40 +439,173 @@ pub fn resort<R: ReadAt, S: TraceSink + Send>(
         strategy,
         ..SortReport::default()
     };
-    match strategy {
-        SortStrategy::External if !already_sorted => {
-            let dir = opts.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
-            let (runs, spilled) = external(file, order, stride, hl, data_budget, &dir, sink)?;
-            report.runs = runs;
-            report.spilled_bytes = spilled;
-        }
-        SortStrategy::InMemory => {
-            let layout = file.layout();
-            let mut all = vec![0u8; data_bytes as usize];
-            let per = n.div_ceil(rayon::current_num_threads()).max(1);
-            all.par_chunks_mut(per * stride)
-                .enumerate()
-                .try_for_each(|(c, buf)| {
-                    file.reader()
-                        .read_at(layout.trace_offset((c * per) as u64), buf)
-                })?;
-            let budget = Budget::bytes(data_budget - data_bytes as u64);
-            stream(n, stride, hl, budget, sink, |j, out| {
-                let t = order[j] as usize;
-                out.copy_from_slice(&all[t * stride..(t + 1) * stride]);
-                Ok(())
+    let layout = file.layout();
+    if already_sorted && n > 0 && stride > 0 {
+        let per = stream_chunk_traces(Budget::bytes(data_budget), stride);
+        if let Some(all) = file.reader().as_bytes() {
+            let start = usize::try_from(layout.data_start)
+                .map_err(|_| invalid("data offset does not fit"))?;
+            let total_bytes = n
+                .checked_mul(stride)
+                .ok_or_else(|| invalid("trace data size overflows"))?;
+            let end = start
+                .checked_add(total_bytes)
+                .ok_or_else(|| invalid("trace data range overflows"))?;
+            let data = all.get(start..end).ok_or_else(eof_err)?;
+            for block in data.chunks(per * stride) {
+                sink.write_block(block, stride, hl)?;
+            }
+        } else {
+            stream_chunks(n, per, stride, hl, sink, |first, buf| {
+                file.reader()
+                    .read_at(layout.trace_offset(first as u64), buf)
             })?;
         }
-        _ => {
-            let layout = file.layout();
-            let budget = Budget::bytes(data_budget);
-            stream(n, stride, hl, budget, sink, |j, out| {
-                file.reader().read_at(layout.trace_offset(order[j]), out)
-            })?;
+    } else {
+        match strategy {
+            SortStrategy::External if !already_sorted => {
+                let dir = opts.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
+                let (runs, spilled) = external(file, order, stride, hl, data_budget, &dir, sink)?;
+                report.runs = runs;
+                report.spilled_bytes = spilled;
+            }
+            SortStrategy::InMemory => {
+                if let Some(all_bytes) = file.reader().as_bytes() {
+                    let budget = Budget::bytes(data_budget);
+                    gather_from_bytes(
+                        all_bytes,
+                        layout.data_start,
+                        &order,
+                        stride,
+                        hl,
+                        budget,
+                        sink,
+                    )?;
+                } else {
+                    let mut all = vec![0u8; data_bytes as usize];
+                    let per = n.div_ceil(rayon::current_num_threads()).max(1);
+                    all.par_chunks_mut(per * stride)
+                        .enumerate()
+                        .try_for_each(|(c, buf)| {
+                            file.reader()
+                                .read_at(layout.trace_offset((c * per) as u64), buf)
+                        })?;
+                    let budget = Budget::bytes(data_budget - data_bytes as u64);
+                    stream(n, stride, hl, budget, sink, |j, out| {
+                        let t = order[j] as usize;
+                        out.copy_from_slice(&all[t * stride..(t + 1) * stride]);
+                        Ok(())
+                    })?;
+                }
+            }
+            _ => {
+                let budget = Budget::bytes(data_budget);
+                if let Some(all_bytes) = file.reader().as_bytes() {
+                    gather_from_bytes(
+                        all_bytes,
+                        layout.data_start,
+                        &order,
+                        stride,
+                        hl,
+                        budget,
+                        sink,
+                    )?;
+                } else {
+                    let per = stream_chunk_traces(budget, stride);
+                    stream_chunks(n, per, stride, hl, sink, |first, buf| {
+                        let count = buf.len() / stride;
+                        let slice = &order[first..first + count];
+                        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+                        let mut i = 0usize;
+                        while i < count {
+                            let t0 = slice[i];
+                            let mut end = i + 1;
+                            while end < count && slice[end] == t0 + (end - i) as u64 {
+                                end += 1;
+                            }
+                            runs.push((t0, i, end - i));
+                            i = end;
+                        }
+                        if runs.len() <= 4 {
+                            for (t0, dst_i, len) in runs {
+                                file.reader().read_at(
+                                    layout.trace_offset(t0),
+                                    &mut buf[dst_i * stride..(dst_i + len) * stride],
+                                )?;
+                            }
+                            Ok(())
+                        } else {
+                            let mut slices: Vec<(u64, &mut [u8])> = Vec::with_capacity(runs.len());
+                            let mut rest = buf;
+                            for (t0, _, len) in runs {
+                                let (head, tail) = rest.split_at_mut(len * stride);
+                                slices.push((t0, head));
+                                rest = tail;
+                            }
+                            slices.into_par_iter().try_for_each(|(t0, dst)| {
+                                file.reader().read_at(layout.trace_offset(t0), dst)
+                            })
+                        }
+                    })?;
+                }
+            }
         }
     }
     sink.finish()?;
     Ok(report)
+}
+
+/// Gather traces in `order` directly from a mapped/in-memory slice, coalescing
+/// contiguous runs into single `copy_from_slice` calls.
+fn gather_from_bytes<S: TraceSink + Send>(
+    all: &[u8],
+    data_start: u64,
+    order: &[u64],
+    stride: usize,
+    hl: usize,
+    budget: Budget,
+    sink: &mut S,
+) -> Result<()> {
+    let n = order.len();
+    if n == 0 || stride == 0 {
+        return Ok(());
+    }
+    let per = stream_chunk_traces(budget, stride);
+    let sub = (65_536 / stride.max(1)).max(1);
+    let base = usize::try_from(data_start).map_err(|_| invalid("data offset does not fit"))?;
+    stream_chunks(n, per, stride, hl, sink, |first, buf| {
+        let copy_sub = |start_i: usize, sub_buf: &mut [u8]| -> Result<()> {
+            let count = sub_buf.len() / stride;
+            let ord = &order[start_i..start_i + count];
+            let mut i = 0usize;
+            while i < count {
+                let t0 = ord[i];
+                let mut end = i + 1;
+                while end < count && ord[end] == t0 + (end - i) as u64 {
+                    end += 1;
+                }
+                let run_bytes = (end - i) * stride;
+                let src_lo = base
+                    .checked_add((t0 as usize).checked_mul(stride).ok_or_else(eof_err)?)
+                    .ok_or_else(eof_err)?;
+                let src_hi = src_lo.checked_add(run_bytes).ok_or_else(eof_err)?;
+                let src = all.get(src_lo..src_hi).ok_or_else(eof_err)?;
+                sub_buf[i * stride..i * stride + run_bytes].copy_from_slice(src);
+                i = end;
+            }
+            Ok(())
+        };
+        let count = buf.len() / stride;
+        if count <= sub {
+            copy_sub(first, buf)
+        } else {
+            buf.par_chunks_mut(sub * stride)
+                .enumerate()
+                .map(|(idx, sub_buf)| copy_sub(first + idx * sub, sub_buf))
+                .find_first(Result::is_err)
+                .unwrap_or(Ok(()))
+        }
+    })
 }
 
 /// Whether `path` is on a rotating disk, from Linux `/proc/self/mountinfo`
@@ -306,32 +708,51 @@ fn external<R: ReadAt, S: TraceSink + Send>(
     tmp.file.set_len(n as u64 * stride as u64)?;
     let mut blocks: Vec<(usize, &mut [u64])> = rank.chunks_mut(block).enumerate().collect();
     let layout = file.layout();
+    let all = file.reader().as_bytes();
+    #[derive(Default)]
+    struct WaveBuf {
+        input: Vec<u8>,
+        sorted: Vec<u8>,
+        local: Vec<(u64, u32)>,
+    }
+    let active_tasks = (tasks as usize).min(blocks.len());
+    let mut wave_bufs: Vec<WaveBuf> = (0..active_tasks).map(|_| WaveBuf::default()).collect();
     for wave in blocks.chunks_mut(tasks as usize) {
+        let wave_len = wave.len();
         wave.par_iter_mut()
-            .try_for_each(|(r, ranks)| -> Result<()> {
+            .zip(wave_bufs[..wave_len].par_iter_mut())
+            .try_for_each(|((r, ranks), wb)| -> Result<()> {
                 let a = *r * block;
                 let len = ranks.len();
-                let mut input = vec![0u8; len * stride];
-                file.reader()
-                    .read_at(layout.trace_offset(a as u64), &mut input)?;
-                let mut local: Vec<(u64, u32)> = ranks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &rk)| (rk, i as u32))
-                    .collect();
-                local.sort_unstable();
-                let mut sorted = vec![0u8; len * stride];
-                for (j, &(rk, i)) in local.iter().enumerate() {
+                let bytes = len * stride;
+                let src: &[u8] = if let Some(all) = all {
+                    let lo = usize::try_from(layout.trace_offset(a as u64))
+                        .map_err(|_| invalid("offset does not fit"))?;
+                    let hi = lo.checked_add(bytes).ok_or_else(eof_err)?;
+                    all.get(lo..hi).ok_or_else(eof_err)?
+                } else {
+                    wb.input.resize(bytes, 0);
+                    file.reader()
+                        .read_at(layout.trace_offset(a as u64), &mut wb.input[..bytes])?;
+                    &wb.input[..bytes]
+                };
+                wb.local.clear();
+                wb.local
+                    .extend(ranks.iter().enumerate().map(|(i, &rk)| (rk, i as u32)));
+                wb.local.sort_unstable();
+                wb.sorted.resize(bytes, 0);
+                for (j, &(rk, i)) in wb.local.iter().enumerate() {
                     let i = i as usize;
-                    sorted[j * stride..(j + 1) * stride]
-                        .copy_from_slice(&input[i * stride..(i + 1) * stride]);
+                    wb.sorted[j * stride..(j + 1) * stride]
+                        .copy_from_slice(&src[i * stride..(i + 1) * stride]);
                     ranks[j] = rk;
                 }
-                drop(input);
-                tmp.file.write_all_at(&sorted, (a * stride) as u64)?;
+                tmp.file
+                    .write_all_at(&wb.sorted[..bytes], (a * stride) as u64)?;
                 Ok(())
             })?;
     }
+    drop(wave_bufs);
     drop(blocks);
 
     // Merge. Three chunk buffers are live: the chunk the sink is writing, the
