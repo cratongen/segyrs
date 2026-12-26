@@ -33,9 +33,31 @@ theme:
       accent: custom
       toggle: {icon: material/weather-sunny, name: Light mode}
 
+exclude_docs: |
+  design.md
+
 extra_css:
   - brand/tokens.css
   - stylesheets/segyrs.css
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          # Read from python/segyrs and its .pyi stub without compiling the Rust extension in CI.
+          paths: [python]
+          options:
+            allow_inspection: false
+            docstring_style: numpy
+            show_root_heading: true
+            show_root_full_path: false
+            show_source: false
+            show_signature_annotations: true
+            separate_signature: true
+            members_order: source
+            inherited_members: true
+            heading_level: 2
 
 markdown_extensions:
   - admonition
@@ -59,22 +81,23 @@ validation:
 
 nav:
   - Home: index.md
+  - Install: install.md
   - Guide:
-      - User guide: user-guide.md
-      - Writing SEG-Y: writing.md
-      - Manipulation at scale: manipulation.md
-      - Viewer and notebook: viewer.md
-      - Cloud and Zarr: cloud-and-zarr.md
+      - Reading and geometry: user-guide.md
+      - Writing and editing: writing.md
+      - Processing at scale: manipulation.md
       - Sample formats: formats.md
+      - Cloud and Zarr: cloud-and-zarr.md
+      - Viewer and benchmarks: viewer.md
   - Examples:
       - Exploring a 3D volume: examples/explore-3d-volume.md
       - Pre-stack gathers and 2D lines: examples/prestack-and-2d.md
       - Writing and editing SEG-Y: examples/write-and-edit.md
-  - Benchmarks: benchmarks.md
-  - Design: design.md
-  - Project:
-      - Install and release: install-and-release.md
-      - Release checklist: release-checklist.md
-      - Roadmap: roadmap.md
-      - Contributing: contributing.md
-      - Brand: brand.md
+  - Case studies:
+      - 3D survey QC and Zarr export: case-studies/survey-qc-and-zarr.md
+      - Pre-stack gather conditioning: case-studies/prestack-conditioning.md
+  - API:
+      - Overview: api/index.md
+      - Volume and geometry: api/volume.md
+      - Writing and editing: api/writing.md
+      - Viewing and errors: api/viewing-and-errors.md

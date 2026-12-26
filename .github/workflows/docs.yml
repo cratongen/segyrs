@@ -3,12 +3,14 @@ name: docs
 # Builds the MkDocs site with the same mise task as local work (`mise run docs-build`, strict)
 # and publishes it to GitHub Pages (https://cratongen.github.io/segyrs/) on every push to main,
 # or by hand. The organization's free plan serves Pages from public repositories only, so the
-# deploy job is skipped while the repository is private; see docs/install-and-release.md. The build needs no Rust and no extension: the pages are prose.
+# deploy job is skipped while the repository is private. The build reads docstrings statically
+# from python/segyrs without compiling the Rust extension.
 on:
   push:
     branches: [main]
     paths:
       - "docs/**"
+      - "python/segyrs/**"
       - "mkdocs.yml"
       - "mise.toml"
       - ".github/workflows/docs.yml"

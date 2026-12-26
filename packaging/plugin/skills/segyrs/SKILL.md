@@ -149,7 +149,7 @@ Correct segyrs code still reads the whole file, or walks it in Python, when it i
 
 `headers["cdp_x"]` decodes one column, in Rust, on all cores. `header_table()`, `items()` and `values()` decode every column. Ask for the fields you use.
 
-`section.plot()` reads the plane it draws. A 3D volume draws its first plane. Do not call `numpy()` on the cube in order to draw one inline.
+`section.plot()` reads the plane it draws. A 3D volume draws its first plane. Do not call `numpy()` on the cube just to draw one inline.
 
 ### One call, not a Python loop
 
@@ -219,7 +219,7 @@ segyrs.concat(["survey.sgy", "crop.sgy"], "joined.sgy")
 
 ### Do not promise a speed
 
-Give the user a time or a speedup only after you ran the code and timed it. Otherwise say it was not measured. The measured comparisons are at https://cratongen.github.io/segyrs/benchmarks/ . Quote a number from that page, with its load and its date, or run your own timing. Do not invent one.
+Give the user a time or a speedup only after you ran the code and timed it. Otherwise say it was not measured. The measured comparisons are at https://cratongen.github.io/segyrs/viewer/#measured-benchmarks-against-segyio . Quote a number from that page, with its load and its date, or run your own timing. Do not invent one.
 
 ## Hand it to a sibling
 

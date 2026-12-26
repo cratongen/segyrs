@@ -1,112 +1,115 @@
-# Viewer and notebook
+# Viewer and benchmarks
 
-segyrs draws its own pictures. There is no matplotlib, no xarray and no dask. Two crates do it:
+`segyrs` renders seismic sections in Rust with no matplotlib dependency. Built-in PNG rendering (`Volume.plot` and Jupyter display) ships in the standard wheel, while the experimental interactive native window (`segyrs.view`) builds from a repository checkout. This page covers both rendering paths and summarizes measured benchmarks against `segyio`.
 
-| Crate | What it holds | Window dependencies |
+## Built-in PNG rendering (`Volume.plot`)
+
+Call `.plot()` on any 2D selection (inline section, crossline section, gather, time slice, or contiguous slice window) to get a `segyrs.Picture`:
+
+```python
+import segyrs
+
+vol = segyrs.open("survey.sgy")
+pic = vol.sel(inline=1020).plot(vmin=-2, vmax=2, colormap="seismic", width=640, height=400)
+pic.save("inline1020.png")
+assert pic.traces_read == 60
+```
+
+`Picture` exposes `png` (raw PNG bytes), `text` (a one-line summary of the drawn plane, grid, clip, and colormap), `note` (wiggle fallback or decimation note, if any), and `traces_read`. In Jupyter notebooks, both `Picture` and `Volume` display inline via `_repr_mimebundle_`. Plotting a 3D or 4D `Volume` directly draws the first slice along the slowest axis without reading the rest of the cube.
+
+### Display options and binning
+
+| Option | Values / default | Behavior |
 | --- | --- | --- |
-| `segyrs-draw` | Plane read, binning to the pixel grid, symmetric p98 clip, colormaps, ticks, wiggle and variable area, PNG, the header map | none |
-| `segyrs-view` | The native window: eframe on wgpu, with a softbuffer CPU fallback | behind the `window` feature (on by default) |
+| `width`, `height` | `800`, `480` | Plot area in pixels. |
+| `vmin`, `vmax` | `None` | Symmetric clip magnitude `max(|vmin|, |vmax|)`. When omitted, uses the symmetric 98th percentile of `|v|` over live finite samples in the drawn view. |
+| `colormap` | `"grey"` (default), `"seismic"`, `"amber"` | 256-entry built-in LUT. |
+| `polarity` | `"normal"` (default), `"reversed"` | `"reversed"` negates sample values before colormap lookup. |
+| `gain` | `1.0` | Scalar multiplier applied before clipping. |
+| `wiggle` | `None`, `"off"`, `"line"`, `"area"` | Wiggle lines or filled positive lobes. |
+| `wiggle_every` | `1` | Draws one trace in `N` (implies `wiggle="line"`), decimating density underneath too. |
+| `density` | `True` | Toggle background density image under wiggles. |
 
-`crates/segyrs` (the reader) depends on neither.
+The renderer reads only the traces and vertical window visible in the plane. When more traces or samples than pixels fall into one pixel cell, the renderer keeps the sample of largest absolute amplitude so thin reflectors survive zoom-out. Dead traces (from `dead_trace="trace_id"` or a bool mask) and non-finite values stay out of the p98 clip calculation and render as a grey hatch.
 
-## One picture of one plane
+Wiggles require at least 3 pixels per trace. When traces are denser than that, `plot()` falls back to density and explains why in `pic.note` (for example suggesting `wiggle_every=4`). Stepped selections such as `isel(crossline=slice(0, 1000, 10))` read and draw only the kept traces.
 
-```rust
-use segyrs::OpenOptions;
-use segyrs_draw::{picture, Dim, PlaneSpec, Source, Style};
+## Native viewer window (`segyrs.view`)
 
-let src = Source::open("test-data/small.sgy", &OpenOptions::default())?;
-let spec = PlaneSpec::new(vec![(Dim::Inline, 2)], 800, 480); // inline position 2, plot area 800x480
-let pic = picture(&src, &spec, &Style::default())?;
-std::fs::write("inline.png", &pic.png)?;
-println!("{}", pic.text); // what was drawn, the clip and where it came from
+`segyrs.view(volume_or_path, ...)` opens an interactive native window (eframe on wgpu, with a softbuffer CPU fallback when no GPU adapter exists or `SEGYRS_VIEW_RENDERER=cpu`). It is experimental and lives in the `segyrs-view` extension, which is not part of the 0.1.0 PyPI wheel. Build it from a repository checkout with `mise run build`; see [Install](install.md#native-viewer-window-from-a-checkout).
+
+<!-- doc-block: no-run, opens a window and waits until it is closed -->
+```python
+segyrs.view(vol, colormap="seismic", gain=1.2)
+segyrs.view("survey.sgy", renderer="cpu")
 ```
 
-`cargo run -p segyrs-draw --example section -- FILE OUT.png [DIM INDEX | map] [grey|seismic|amber|wiggle|area]` does the same from the command line (an example, not a CLI).
+The window starts on the selection you pass, releases the GIL while open, closes on Ctrl-C (`KeyboardInterrupt`), and returns `"gpu"` or `"cpu"`. On headless machines with no display, `segyrs.view` raises `SegyrsError`; use `Volume.plot()` there. Changing clip, gain, polarity, or colormap in the toolbar updates GPU uniforms without rereading trace bytes.
 
-Dims are `inline`, `crossline`, `offset` (only on a pre-stack grid), then `time` (or `depth` with `Source::depth(true)`). A file that is not a complete sorted grid has dims `trace` and `time`. A plane fixes every dim except two, by position (`isel`). The first free dim is the image x axis, the second is y.
+## Measured benchmarks against `segyio`
 
-| Fixed | Picture |
+Every figure below comes directly from the benchmark harness in [`benchmarks/`](https://github.com/cratongen/segyrs/tree/main/benchmarks). Nothing is extrapolated across machines, and rows where `segyio` is faster are reported alongside the reason.
+
+### Test environment and method
+
+| Item | Setting |
 | --- | --- |
-| `inline` | crossline by time section |
-| `crossline` | inline by time section |
-| `time` | inline by crossline slice, one sample from every trace |
-| `inline`, `crossline` (pre-stack) | offset by time gather |
-| nothing, on a `(trace, time)` file | the whole line |
+| Date | 2026-11-17 (segyrs 0.1.0 checkout, UTC-3) |
+| Machine | Intel i9-13980HX, 32 threads, 30 GB RAM, Micron 2400 NVMe |
+| Scripts | `bench_vs_segyio.py`, `bench_write_vs_segyio.py`, `bench_irregular.py`, `check_irregular.py` |
+| Baseline | segyio 1.9.15 with NumPy 2.5.5 on Python 3.13 (`f.mmap()` enabled for tuned regular runs; `ignore_geometry=True` + `f.mmap()` on irregular files) |
+| Rounds | Fresh Python subprocess per run; 5 alternating rounds per row (3 for whole cube), median reported |
+| Cold vs warm | Cold evicts page cache with `POSIX_FADV_DONTNEED` and times open + operation; warm preloads the file and times the operation |
 
-## What is read
+### Regular 3D grids (`segyio` tuned with `mmap`)
 
-`Source::open` maps the file and lets the core scan the trace headers once. No sample byte is read then. `Source::from_file` draws from a core `File` that is already open, through any owner (`Box`, `Arc`, or the Python `File`): its header columns and trace index are reused, and only trace 0's header is read again, for the recording delay (`from_file_reuses_the_open_scan_and_index`). Sample windows are read through that File's reader, so an object-store file draws the same way as a mapped one. A grid cell finds its trace through the core's `(inline, crossline)` index (`File::trace_index`), the same index `sel` uses, so the picture and the Volume agree on which trace sits where.
+Synthetic 1000 x 1000 x 1000 Matérn cubes (`bench_vs_segyio.py`, `SEGYIO_MMAP=1`). Ratio is `segyio / segyrs` (> 1 means `segyrs` is faster).
 
-`Source::section` reads only the traces of the plane, and only the samples inside the vertical window. A time or depth slice reads one sample per trace. Traces are decoded on rayon straight to f32. The test `test_s06_one_plane_png_reads_only_that_plane` puts a read counter under the source and checks that every byte read lies inside that plane's samples, each read once.
+**IEEE float32, big-endian, inline-sorted (4.24 GB)**
 
-The float grid is never larger than the plot area. When more traces or samples than pixels fall in one cell, the cell keeps the sample of largest magnitude, so a thin peak survives zooming out (`test_x09_bins_to_pixel_grid_once`). When fewer, the image stretches each cell into a block (nearest). The window can also interpolate (linear); the PNG does not.
+| Operation | Cold segyio | Cold segyrs | Cold ratio | Warm segyio | Warm segyrs | Warm ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Open | 0.2965 s | 0.0335 s | 8.8x | 0.0059 s | 0.0039 s | 1.5x |
+| One inline (1000 traces) | 0.2663 s | 0.0414 s | 6.4x | 0.0014 s | 0.0020 s | 0.7x |
+| One crossline (1000 traces) | 1.0386 s | 0.0420 s | 24.7x | 0.0042 s | 0.0017 s | 2.4x |
+| Time slice (all traces) | 1.6577 s | 1.4742 s | 1.1x | 0.0975 s | 0.0447 s | 2.2x |
+| One header column (`cdp_x`) | 1.6299 s | 1.4338 s | 1.1x | 0.0889 s | 0.0421 s | 2.1x |
+| 1000 random traces, one call each | 1.0593 s | 0.6743 s | 1.6x | 0.0097 s | 0.0140 s | 0.7x |
+| Whole cube into NumPy | 2.0625 s | 1.6225 s | 1.3x | 0.8441 s | 0.2505 s | 3.4x |
 
-The displayed value is f32. int32, int64, uint32, uint64 and float64 samples that f32 cannot hold are rounded for display only. The window's cursor readout reads the exact file value of one sample when the cell is one sample of one trace.
+**IBM float32, big-endian, crossline-sorted (4.24 GB)**
 
-## Clip
+| Operation | Cold segyio | Cold segyrs | Cold ratio | Warm segyio | Warm segyrs | Warm ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Open | 0.2657 s | 0.0267 s | 10.0x | 0.0059 s | 0.0034 s | 1.7x |
+| One inline (1000 traces) | 1.1854 s | 0.0412 s | 28.8x | 0.0046 s | 0.0019 s | 2.4x |
+| One crossline (1000 traces) | 0.2708 s | 0.0440 s | 6.2x | 0.0024 s | 0.0019 s | 1.3x |
+| Time slice (all traces) | 1.5502 s | 1.4134 s | 1.1x | 0.0826 s | 0.0425 s | 1.9x |
+| One header column (`cdp_x`) | 1.6083 s | 1.3679 s | 1.2x | 0.0744 s | 0.0419 s | 1.8x |
+| 1000 random traces, one call each | 1.0392 s | 0.7831 s | 1.3x | 0.0108 s | 0.0152 s | 0.7x |
+| Whole cube into NumPy | 2.9078 s | 1.6278 s | 1.8x | 1.7055 s | 0.2826 s | 6.0x |
 
-With no clip set, the clip is the symmetric 98th percentile (nearest rank) of `|v|` over the finite values of the drawn grid. Only the drawn view is used; the rest of the file is not read. NaN and infinities never enter the ranking. The colour range is `-clip` to `+clip`, divided by the gain.
+Without `f.mmap()` (default `segyio`), `segyio`'s warm time slice and header column drop to 0.34 s to 0.54 s (8.7x to 12.8x slower than `segyrs`), and warm whole-cube IBM decode takes 2.1366 s against 0.2768 s (7.7x).
 
-The p98 is taken over the binned grid, so on a zoomed-out view it follows max-abs bins, not every raw sample. The title says `p98 of view` to make that visible. A clip passed by the caller (`Style::clip`, Python `vmin`/`vmax`) reads exactly the same bytes.
+### Writing and in-place editing
 
-Dead traces follow roadmap decision 7: every stored trace is live unless the caller passes a live mask (`PlaneSpec::live`, the Volume's `trace_mask`). `Source::trace_id_mask()` builds one from trace identification code 2. A masked trace is not read, stays out of the clip, and draws as a grey hatch (`test_x12_clip_ignores_dead_and_non_finite`). Non-finite samples also draw as the hatch.
+Measured on a 1,000,000-trace x 100-sample IEEE file (0.64 GB, `bench_write_vs_segyio.py`, 5 alternating rounds, synced to disk):
 
-## Axes
+| Operation | segyio | segyrs | Ratio |
+| --- | ---: | ---: | ---: |
+| Copy whole file to new SEG-Y (same format, synced) | 24.647 s | 0.349 s | 70.6x |
+| Set `offset` header on every trace in place (synced) | 3.975 s | 0.486 s | 8.2x |
 
-Default axes are the dims: crossline and time for an inline, never a 2D coordinate such as `cdp_x` (`test_x13_default_axes_are_dims_map_reads_no_samples`). Time is the recording delay of trace 0 (with the time scalar of bytes 215-216) plus the index times the header sample interval, in milliseconds.
+### Irregular files and correctness
 
-`PlaneSpec::x_coord` labels a section's x axis with a header coordinate instead (`cdp_x`, `cdp_y`, `inline`, `crossline`, `offset`). If that axis is not monotonic, the call fails with `UnsortedCoordinate` and reads nothing. With `sort: true` the columns are sorted together with their coordinate (`test_x11_unsorted_axis_sorts_or_raises`).
+Tested across four irregular files (`bench_irregular.py`, `check_irregular.py`): `sparse_holes` (637,995 traces, 35% empty), `unsorted` (1,000,000 shuffled traces), `prestack_varfold` (2,025,842 varying-fold traces), and `regular_one_bad` (1,000,000 traces with one corrupted crossline header near the middle).
 
-`map_image` draws `cdp_x` against `cdp_y` (scalars applied), one dot per trace, equal scale. It uses the header columns from the open and reads nothing more.
+- With geometry enabled, `segyio` refuses `sparse_holes`, `unsorted`, and `prestack_varfold`, and opens `regular_one_bad` as a regular grid without warning about the corrupted header.
+- `segyrs` opens all three irregular files accurately as `(trace, time)` with full `(inline, crossline)` selection. On `regular_one_bad`, `scan="auto"` catches the corrupted trace header during read and raises `GeometryAssumptionError` naming the trace and both keys; `scan="full"` opens the true sparse layout.
+- Using `index_cache` cuts cold open times on irregular files from 0.239 s to 0.094 s (`sparse_holes`), 0.313 s to 0.094 s (`unsorted`), and 0.636 s to 0.220 s (`prestack_varfold`), making cold single-inline reads faster than `segyio` with `ignore_geometry=True`.
 
-## Colour
+### Where `segyio` is faster
 
-Three LUTs are written in this repository, 256 entries each: `grey` (default), `seismic` (dark blue, blue, white at zero, red, dark red) and `amber` (sequential, rising lightness, for one-sided attributes). None is claimed to be perceptually uniform. Polarity reversed flips the sign before the LUT. The window uploads the same LUT bytes, and `gpu_matches_cpu_lut_when_an_adapter_exists` checks that the GPU colours match the CPU within one level.
-
-Wiggles (`Wiggle::Line`) and variable area (`Wiggle::Area`, positive lobes filled) are drawn with tiny-skia only when every trace owns at least 3 pixels. Below that they would merge into a black box, so only density is painted, and the fallback is never silent: `Picture::note` (also in `Picture::text` and on the image under the title) says, for example, `wiggle needs >= 3 px per trace (1000 traces on 800 px); showing density; try wiggle_every=4`. A wiggle asked for on a time slice says `wiggle needs time or depth free`. `xcur` is the excursion at the clip in trace spacings.
-
-`Style::wiggle_every = N` (Python `wiggle_every=N`) draws one trace in N so a dense section still shows wiggles. `picture` reads only those traces (`PlaneSpec::x_step`), so the density under the wiggles is decimated too, and the note says `wiggle_every=N: one trace in N`. `picture` refuses it on a time or depth slice. The window applies it to a section while a wiggle is drawn (`ViewState::spec`) and ignores it on a slice.
-
-## Stepped windows
-
-`PlaneSpec::x_step` and `y_step` keep one position in N along each image axis, counted from the start of `x_range` and `y_range`, on sections and on slices. A section reads the vertical window of each kept trace in one piece and keeps every `y_step`-th sample; a slice reads only the kept traces (`stepped_section_reads_every_step_th_position_and_sample`, `stepped_slice_reads_every_step_th_trace`). `wiggle_every` multiplies `x_step`.
-
-Tick labels use a 5x7 bitmap font drawn for segyrs, so the draw crate needs no font file.
-
-## Notebook image
-
-`segyrs_draw::notebook(&source, &fixed, clip, live)` returns PNG bytes and a `text/plain` line for a 2D selection. The plot area is capped at 800 by 480 pixels (`NOTEBOOK_PIXELS`), a product limit so a notebook does not embed a full-resolution section. A selection with more than two free dims fails with `NotTwoD`, whose message names the `sel` calls that make a plane, and reads nothing (`test_x10_cube_refuses_and_names_sel`). `Source::default_fixed()` gives the plane roadmap decision 5 describes: the first index of the slowest grid axis (and of offset on a pre-stack grid).
-
-## Window
-
-`segyrs_view::run(Arc<Source>, ViewOptions)` opens one window on the calling thread and blocks until it closes. `cargo run -p segyrs-view --example view -- FILE [gpu|cpu]` opens it on a file.
-
-- With a wgpu adapter: eframe with the wgpu renderer. The float grid is an R32Float texture read with `textureLoad`, so no float-filtering feature is required. The LUT, clip, gain, polarity and colormap are a uniform. Changing them rereads nothing; a new plane, index or zoom reads the plane again, on a worker thread.
-- With no adapter, or `SEGYRS_VIEW_RENDERER=cpu`: a winit window that presents the draw crate's image with softbuffer. Keys: left and right step, page up and down step by 10, tab changes the plane, `p` polarity, `c` colormap, `w` wiggle, `+` and `-` gain, `a` back to the p98 clip, `r` reset zoom, escape closes. The title shows the cursor readout.
-- The toolbar holds the plane (inline section, crossline section, time slice, gather), an index stepper per fixed dim, the clip (p98 or a value), gain, polarity, colormap, wiggle, nearest or linear, and reset zoom. The wheel zooms around the cursor, dragging pans, and a double click resets. The status line is the cursor readout.
-
-The event loop is created once per process and reused, so `run` can be called again after a window closes. It has to be the main thread. On a machine with no display `run` returns `ViewError::NoDisplay`; the notebook image is the path there. `ViewOptions::interrupt` is polled about five times a second and closes the window when it returns true.
-
-## Python
-
-The notebook picture is in the segyrs wheel: `crates/segyrs-py/src/view.rs` (class `_segyrs.Drawer`, one per opened file) and `python/segyrs/_view.py`. A `Drawer` wraps the Volume's own `_segyrs.File` (`Source::from_file`), so drawing never scans the headers a second time, and a Volume opened from a URL draws through its object-store reader (`test_remote_volume_draws`).
-
-The window is experimental and is not in the segyrs wheel. It is the separate `segyrs-view` package (`crates/segyrs-view-py`, module `_segyrs_view`), built with the `window` feature. It is not part of the 0.1.0 release on PyPI and will be published later. From a checkout, `mise run build` installs segyrs and the viewer into `.venv`:
-
-```bash
-mise install
-mise run build
-```
-
-Without it, `segyrs.view` raises `ImportError` that says the viewer is not in the 0.1.0 release on PyPI and names `mise run build`. `Volume.plot` and the notebook image need no viewer. The extension opens its own `segyrs::File` on the Volume's reader, which `_segyrs.File.reader()` hands over as a capsule (`segyrs::bridge`), so it reads the same map or the same remote cache. It scans the trace headers once more when the window opens.
-
-- `Volume.plot(**opts)` returns a `segyrs.Picture` (`png`, `text`, `note`, `traces_read`). The Volume's selection becomes positions in the opened file: dims selected away are `PlaneSpec::fixed`, kept dims are `x_range` and `y_range`, and a kept dim selected with a step (`isel(crossline=slice(0, 1000, 10))`, or a list with a constant step) becomes `x_step` or `y_step`, so only those traces and samples are read. A Volume with more than two free dims is fixed with `Source::default_fixed()` at the start of its own selection (roadmap decision 5). With no `vmin`/`vmax` the clip is the p98 of the drawn view, otherwise `max(|vmin|, |vmax|)`. The Volume's `trace_mask` is `live` when the file was opened with `dead_trace`.
-- `Volume._repr_mimebundle_` returns `image/png` and `text/plain` from the same call at `NOTEBOOK_PIXELS`. A stepped selection draws decimated. A selection that is not a plane (one dim, or a kept dim that is not ascending with a constant step, such as `[0, 1, 3]` or a reversed slice) returns `text/plain` only, with the reason.
-- `segyrs.view(volume_or_path, ...)` calls `segyrs_view::run` with the plane's `fixed`, the clip, `live` and the style, with the interpreter detached. It starts on the selection: `ViewOptions::region` holds the window and step of the two free dims, so the window opens zoomed to the selected window and reads one position in each step until the plane changes. `wiggle_every=N` (which implies `wiggle="line"`) thins a wiggled section. A scattered selection raises `ValueError` before any window. `ViewOptions::interrupt` re-attaches to run `check_signals`, so Ctrl-C closes the window and raises `KeyboardInterrupt`. `ViewError::NoDisplay` and every other `ViewError` raise `SegyrsError`.
-
-`test_s06_quick_start_inline_reads_only_that_inline` (python/tests/test_view.py) runs the README quick start on `test-data/small.sgy`: the picture reads only that inline's traces (`Picture.traces_read`) and the Volume's own read counter stays at zero.
-
-## Performance
-
-Not measured. No speed figure in this page comes from a benchmark, and none should be quoted until one is run on this machine.
+- **Warm single-trace loops**: calling `vol.isel(...).numpy()` 1000 times in a Python loop crosses the Python-Rust boundary and allocates a `Volume` on each iteration (0.0140 s vs 0.0097 s warm). Use `vol.sel_points(...)` or `vol.isel_points(trace=...)` to decode all scattered traces in one parallel Rust call.
+- **Cold open of irregular files without `index_cache`**: `segyio` with `ignore_geometry=True` reads no trace headers at open (0.003 s), deferring the scan until you search for an inline. `segyrs` scans headers up front (or loads them from `index_cache`).
+- **Cold sequential read of all traces on an irregular file**: `segyio`'s `f.trace.raw[:]` is slightly faster cold than `vol.numpy()` on `(trace, time)` volumes.

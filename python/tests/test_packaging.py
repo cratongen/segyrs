@@ -229,25 +229,8 @@ def test_the_msrv_task_checks_the_workspace_rust_version():
     assert _minor(floor) > _minor(msrv)
     assert re.match(rf"mise exec rust@{re.escape(floor)}\.\d+ -- cargo check", ext)
     assert ext.endswith(" -p segyrs-py")
-    doc = (REPO / "docs" / "install-and-release.md").read_text(encoding="utf-8")
+    doc = (REPO / "docs" / "install.md").read_text(encoding="utf-8")
     assert f"Rust {floor} or newer" in doc
-
-
-def test_the_release_checklist_names_the_gate_and_real_checks():
-    text = (REPO / "docs" / "release-checklist.md").read_text(encoding="utf-8")
-    assert "## Protocol kinds: gate lifted on 2026-11-21" in text
-    assert "protocol kinds `seismic_volume` and `prestack_volume`" in text
-    assert "The lazy, file-backed `Volume` stays" in text
-    assert "| PyPI project name | `segyrs` |" in text
-    assert "segyrs[" not in text and "segyrs-interop-py" not in text
-    tests = "".join(p.read_text("utf-8") for p in (REPO / "python" / "tests").glob("test_*.py"))
-    named = set(re.findall(r"`(test_[a-z0-9_]+)`", text))
-    assert named
-    missing = sorted(n for n in named if f"def {n}(" not in tests)
-    assert not missing
-    tasks = tomllib.loads((REPO / "mise.toml").read_text(encoding="utf-8"))["tasks"]
-    for task in re.findall(r"mise run ([a-z0-9-]+)", text):
-        assert task in tasks, task
 
 
 THIRD_PARTY = "THIRD-PARTY-LICENSES.txt"
@@ -397,9 +380,6 @@ def test_a_code_contribution_starts_with_an_issue():
     guide = (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")
     assert "A code contribution starts with an issue" in guide
     assert "Closes #N" in guide
-    assert "A code contribution starts with an issue" in (
-        REPO / "docs" / "contributing.md"
-    ).read_text(encoding="utf-8")
     templates = REPO / ".github" / "ISSUE_TEMPLATE"
     forms = sorted(p.name for p in templates.glob("*.yml") if p.name != "config.yml")
     assert forms == ["bug.yml", "proposal.yml"]
@@ -411,14 +391,11 @@ def test_a_code_contribution_starts_with_an_issue():
     assert "blank_issues_enabled: false" in (templates / "config.yml").read_text(encoding="utf-8")
 
 
-def test_status_pages_agree_that_m1_to_m5_are_implemented():
-    roadmap = (REPO / "docs" / "roadmap.md").read_text(encoding="utf-8")
-    assert "M1 to M5 are implemented" in roadmap
-    assert "In progress" not in roadmap
+def test_status_pages_have_no_stale_pre_release_text():
     for page in (
         REPO / "README.md",
         REPO / "docs" / "index.md",
-        REPO / "docs" / "install-and-release.md",
+        REPO / "docs" / "install.md",
     ):
         text = page.read_text(encoding="utf-8").lower()
         for stale in ("pre-alpha", "not on pypi", "release is pending", "3.9 to"):
@@ -426,7 +403,7 @@ def test_status_pages_agree_that_m1_to_m5_are_implemented():
 
 
 def test_published_benchmarks_name_their_date_harness_and_versions():
-    page = (REPO / "docs" / "benchmarks.md").read_text(encoding="utf-8")
+    page = (REPO / "docs" / "viewer.md").read_text(encoding="utf-8")
     assert re.search(r"^\| Date \| 2026-\d\d-\d\d", page, re.M)
     assert "segyio 1.9.15" in page and "2.x" not in page
     harness = REPO / "benchmarks"

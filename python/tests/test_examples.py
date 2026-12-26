@@ -1,4 +1,4 @@
-"""The worked examples in docs/examples/ cannot drift from the scripts in examples/.
+"""The worked examples and case studies cannot drift from their scripts in examples/.
 
 Each page names its script. Every ```python block of the page is a verbatim part of the
 script, every ```text block is a verbatim part of what the script prints, and every figure
@@ -16,9 +16,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = {
-    "explore-3d-volume.md": "explore_3d_volume.py",
-    "prestack-and-2d.md": "prestack_and_2d.py",
-    "write-and-edit.md": "write_and_edit.py",
+    "examples/explore-3d-volume.md": "explore_3d_volume.py",
+    "examples/prestack-and-2d.md": "prestack_and_2d.py",
+    "examples/write-and-edit.md": "write_and_edit.py",
+    "case-studies/survey-qc-and-zarr.md": "case_study_3d_survey_qc_zarr.py",
+    "case-studies/prestack-conditioning.md": "case_study_prestack_conditioning.py",
 }
 
 pytestmark = pytest.mark.skipif(
@@ -32,7 +34,8 @@ def _fences(text: str, lang: str) -> list[str]:
 
 @pytest.mark.parametrize("page", sorted(PAGES))
 def test_example_page_matches_its_script(page, tmp_path):
-    text = (ROOT / "docs" / "examples" / page).read_text(encoding="utf-8")
+    doc_path = ROOT / "docs" / page
+    text = doc_path.read_text(encoding="utf-8")
     script = ROOT / "examples" / PAGES[page]
     source = script.read_text(encoding="utf-8")
     run = subprocess.run(
@@ -58,4 +61,4 @@ def test_example_page_matches_its_script(page, tmp_path):
     assert shown, f"{page} shows no figure"
     for name in shown:
         assert (tmp_path / name).is_file(), f"{script.name} does not draw {name}"
-        assert (ROOT / "docs" / "examples" / "img" / name).is_file(), f"{name} is not committed"
+        assert (doc_path.parent / "img" / name).is_file(), f"{name} is not committed"

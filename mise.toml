@@ -137,12 +137,14 @@ run = [
 ]
 
 [tasks.example]
-description = "Run the worked examples in examples/ (each asserts its results), redraw their figures into docs/examples/img, and fail if they differ from the committed ones"
+description = "Run the worked examples and case studies in examples/ (each asserts its results), redraw their figures, and fail if they differ from the committed ones"
 run = [
   "{{config_root}}/.venv/bin/python examples/explore_3d_volume.py --figures docs/examples/img",
   "{{config_root}}/.venv/bin/python examples/prestack_and_2d.py --figures docs/examples/img",
   "{{config_root}}/.venv/bin/python examples/write_and_edit.py --figures docs/examples/img",
-  "git diff --exit-code --stat -- docs/examples/img || { echo 'the example figures changed: review and commit docs/examples/img'; exit 1; }",
+  "{{config_root}}/.venv/bin/python examples/case_study_3d_survey_qc_zarr.py --figures docs/case-studies/img",
+  "{{config_root}}/.venv/bin/python examples/case_study_prestack_conditioning.py --figures docs/case-studies/img",
+  "git diff --exit-code --stat -- docs/examples/img docs/case-studies/img || { echo 'the example figures changed: review and commit the updated PNGs'; exit 1; }",
 ]
 
 [tasks.third-party-licenses]
@@ -166,15 +168,15 @@ description = "actionlint (with shellcheck) over .github/workflows"
 run = "actionlint"
 
 [tasks.docs]
-description = "Serve the docs site on http://127.0.0.1:8000 with live reload (mkdocs-material in a throwaway uv env)"
+description = "Serve the docs site on http://127.0.0.1:8000 with live reload (mkdocs-material and mkdocstrings in a throwaway uv env)"
 env = { UV_CACHE_DIR = "{{config_root}}/.uv-cache", UV_PYTHON_DOWNLOADS = "never" }
-run = "uv run --no-project --python 3.13 --with mkdocs-material==9.7.7 mkdocs serve"
+run = "uv run --no-project --python 3.13 --with mkdocs-material==9.7.7 --with mkdocstrings-python==2.0.9 mkdocs serve"
 
 [tasks.docs-build]
 description = "Build the docs site into site/ with mkdocs build --strict (what the docs workflow deploys), then check its theme against the built Material CSS"
 env = { UV_CACHE_DIR = "{{config_root}}/.uv-cache", UV_PYTHON_DOWNLOADS = "never", SEGYRS_REQUIRE_SITE = "1" }
 run = [
-  "uv run --no-project --python 3.13 --with mkdocs-material==9.7.7 mkdocs build --strict",
+  "uv run --no-project --python 3.13 --with mkdocs-material==9.7.7 --with mkdocstrings-python==2.0.9 mkdocs build --strict",
   "uv run --no-project --python 3.13 --with pytest==9.2.0 --with numpy python -m pytest -q -p no:cacheprovider python/tests/test_docs_theme.py",
 ]
 
